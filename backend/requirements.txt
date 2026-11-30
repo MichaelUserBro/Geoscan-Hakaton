@@ -1,0 +1,8 @@
+# Confirm compatible versions on Windows with Python 3.12 x64 in B-01.
+fastapi
+uvicorn
+rasterio
+rio-tiler
+numpy
+pytest
+httpx

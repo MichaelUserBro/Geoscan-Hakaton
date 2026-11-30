@@ -10,7 +10,13 @@ dist/
 coverage/
 *.tsbuildinfo
 # Data, derived outputs, secrets
-/data/
+/data/*
+!/data/original/
+!/data/optimized/
+/data/original/*
+!/data/original/.gitkeep
+/data/optimized/*
+!/data/optimized/.gitkeep
 *.tif
 *.tiff
 *.TIF

@@ -4,6 +4,9 @@
 ## INIT — 30.11, 12–13 (P0)
 Ветка/первичный коммит: только человек. Распакуй комплект в корень репозитория, проверь .gitignore, установи main, commit/push; сообщи SHA. Назначь роли в чате, уточни окно Anna, дай ссылку на docs. Определи demo laptop позже. Проверь доступ к данным, не складывай TIFF в Git. Согласуй API v1 и отправь Федосу пример metadata/tile. Создай ветку `feat/frontend-bootstrap` от main. Готово: у всех один начальный SHA, все знают свои папки, дедлайн и контрольные точки.
 
+### INIT-01 — Project Scaffold (P0)
+Ветка `chore/project-scaffold`. Подготовить общий каркас по ARCHITECTURE: каталоги frontend, backend, тестов, benchmarks, scripts и локальных данных, минимальные точки входа, манифесты зависимостей и `GET /api/health` по API_CONTRACT. Проверить локальный запуск и Vite proxy в dev и preview. Каркас служит общей основой для задач F-01, B-01 и A-01.
+
 ## F-01 — 13–15 (P0): запускаемый Cesium
 Файлы frontend/package.json, lock, vite.config.ts, src/main.ts, src/cesium/viewer.ts, CSS. Создай vanilla-ts Vite, добавь Cesium и локальные static assets по официальному примеру. Выбери совместимые версии, фиксируй lock, TS strict; добавь `typecheck`. Настрой Vite proxy `/api` и preview proxy, порты 5173/8000, bind loopback. Установи CSS widgets; копируй Workers, Assets, ThirdParty, Widgets и CESIUM_BASE_URL. Создай Viewer с baseLayer false, отключи сетевой geocoder и picker, ellipsoid. Не нужен токен. Контейнер карты имеет ненулевой размер; resize. Камера вращается и зумит; проверить DevTools и отключённую внешнюю сеть. Запусти build/typecheck. Готово: globe виден, assets доступны локально, нет ошибок WebGL/404. Коммит `feat(frontend): bootstrap offline Cesium viewer`. Если 45 минут блокер — минимальный официальный Vite example; не трать время на CSS.
 
