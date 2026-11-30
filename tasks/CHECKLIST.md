@@ -3,15 +3,16 @@
 
 ## 30 ноября
 - [ ] INIT Mikle: main, docs, .gitignore, общий SHA, роли.
+- [ ] INIT-02: согласованный API v1 и ADR-17–26 в общем SHA.
 - [ ] F-01 Cesium offline, typecheck/build.
-- [ ] B-01 Python imports, health, inventory.
+- [ ] B-01 Python imports, health, исходная инвентаризация и запись HANDOFF.
 - [ ] Встреча: CUSTOMER_QUESTIONS и DECISIONS обновлены.
 - [ ] B-02 каталог и metadata.
 - [ ] B-03 первый реальный XYZ PNG.
 - [ ] F-02 реальный TIFF отображается правильно.
 - [ ] B-04 gray/16-bit/multi/NoData.
 - [ ] F-03 flyTo/visibility/opacity/styles.
-- [ ] A-01/A-02 (если доступна): inventory audit/spikes, передача сведений.
+- [ ] A-01/A-02 (если доступна): приём HANDOFF B-01 → A-01, аудит инвентаризации и spikes.
 - [ ] 23:59 совместный MVP smoke, тег при готовности.
 
 ## 1 декабря

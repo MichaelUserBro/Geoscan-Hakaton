@@ -5,23 +5,27 @@
 Из корня ` .\.venv\Scripts\python.exe -m pip check `; ` .\.venv\Scripts\python.exe -m pytest backend/tests -q ` (настроить import path в pytest config; Федос). Использовать FastAPI TestClient/httpx, temp data dir. Минимальный набор:
 | ID | Проверка | Ожидание |
 |---|---|---|
-| T01 | /health без данных | 200, API v1 |
-| T02 | каталог пуст/один валидный/повреждённый TIFF | 200, изоляция ошибок, только TIFF, sidecars не items |
+| T01 | `/api/health` без данных, API-документация на backend | Health 200, API v1. `/openapi.json` возвращает схему, `/docs` и `/redoc` отключены |
+| T02 | Пустой каталог, добавление, изменение и удаление TIFF между запросами, повреждённый TIFF, изменение sidecar | 200, изменения видны при следующем запросе без перезапуска. Изменение sidecar инвалидирует данные растра, сам sidecar не попадает в список. Ошибки отдельных файлов изолированы |
 | T03 | synthetic RGB uint8 CRS EPSG:4326 | bounds WGS84, корректный порядок каналов |
 | T04 | synthetic projected CRS, например EPSG:32636 | tile и bounds правильны; сравнение с известной точкой |
 | T05 | scalar uint16/float32, known gradient | fixed stretch, без швов, NoData/NaN transparent |
 | T06 | RGBA с частичной alpha; multiband 4/5 без alpha | alpha корректная; четвёртый не маска без metadata |
-| T07 | custom bands, invalid indexes/style | правильные цвета, 422 invalid |
-| T08 | отсутствует CRS/повреждённый TIFF | unsupported/error, не ложный слой |
-| T09 | tile вне extent, z/x/y invalid, unknown id, stale rev | прозрачный 200 вне extent; 422/404/409 по контракту |
-| T10 | PNG decode | 256×256 RGBA, content-type image/png |
+| T07 | `/styles`, допустимые и недопустимые каналы, `ready` без пресетов | Допустимые комбинации дают правильные цвета, недопустимые индексы и стиль тайла дают 422. `/styles` возвращает 404 `RASTER_NOT_FOUND`, 422 `UNSUPPORTED_RASTER` или `READ_FAILED`, 500 `INTERNAL` для соответствующих ошибок. Для `ready` без пресетов проверить 200, пустой `items`, `default_style_id: null` и оба значения `allow_custom_bands`. Запрос тайла без стиля по умолчанию и явного `style` возвращает 422 `INVALID_STYLE` |
+| T08 | Отсутствует CRS, TIFF повреждён, покрытие частично или целиком за ±85,051129°, пересечение антимеридиана | Частичное покрытие ограничивается допустимыми широтами и сохраняет доступную часть. Без CRS, при полном выходе за допустимые широты или пересечении антимеридиана metadata возвращает 200 по полной схеме `unsupported`, включая `null` в `min_zoom`, `max_zoom`, `default_style_id`. Нечитаемые метаданные дают `error` в каталоге и 422 `READ_FAILED` в деталях |
+| T09 | Tile вне покрытия, невалидные z/x/y, включая ошибку валидации FastAPI, неизвестный ID, устаревший rev | Прозрачный PNG с 200 вне покрытия. Ошибки 422/404/409 по контракту в JSON `{"error":{"code":"...","message":"..."}}` без абсолютных путей и внутренних деталей |
+| T10 | PNG и направление оси `y` в XYZ. Синтетическая отметка, например 30° в. д., 59° с. ш. | `image/png`, 256×256 RGBA, сохранена alpha. Северная отметка находится в `z=1,x=1,y=0`, южный тайл `z=1,x=1,y=1` её не содержит |
 | T11 | cache (если реализован) | HIT/MISS, bounded eviction, style/revision isolation |
-| T12 | COG (если реализован) | metadata/masks/sample values сохранены; original untouched |
-| T13 | path traversal/недоверенный ID, symlink outside | не читать вне root; не выдавать пути |
+| T12 | COG (если реализован) | Metadata, masks и значения выборки сохранены, исходник неизменен. При выборе COG ID тот же, `revision` меняется |
+| T13 | Недоверенный ID, symlink за пределами корня, одинаковые имена в разных папках, коллизия ID | ID соответствует первым 24 hex-символам SHA-256 для относительного пути с `/` и написанием как на диске. ID устойчив к изменению содержимого и перемещению корневой папки, а перемещение TIFF внутри неё меняет ID. Коллизия обнаруживается без подмены файла. Чтения вне корня и раскрытия путей нет |
 | T14 | 4+ параллельных запроса | нет зависаний/утечек handles, ограниченная память; 503 допустим при перегрузе |
+| T15 | Каталог, metadata и `/styles` для одного снимка до и после изменения исходника, sidecar или стиля. Переключение на COG, если реализовано | `revision` и `default_style_id` совпадают между ответами одного снимка. Идентификатор стиля ссылается на `items` либо равен `null`. После изменения ревизия обновляется и старый `rev` получает 409 `STALE_REVISION` |
 
 ## Frontend
-`cd frontend; npm.cmd ci; npm.cmd run typecheck; npm.cmd run build` (Mikle добавляет `typecheck` → `tsc --noEmit` и проверяет strict). Manual smoke в Edge/Chrome: пустой каталог, реальный каталог, ошибки backend, переключение слоёв/opacity, смена style, flyTo, pan/zoom, отсутствие сети (отключить внешний интернет, loopback оставить), DevTools console/network без неожиданных 404/500, assets локальны. На restart Cesium нет утечки providers/слоёв, controls не блокируют карту. При stale rev обновить, не зациклить. Mock исключительно явный dev режим.
+`cd frontend; npm.cmd ci; npm.cmd run typecheck; npm.cmd run build` (Mikle проверяет `tsc --noEmit` и strict). Manual smoke в Edge/Chrome: пустой каталог, реальный каталог, ошибки backend, переключение слоёв/opacity, смена style, flyTo, pan/zoom, отсутствие сети (отключить внешний интернет, loopback оставить), DevTools console/network без неожиданных 404/500, assets локальны. На restart Cesium нет утечки providers/слоёв, controls не блокируют карту. Mock исключительно явный dev режим.
+
+- **CesiumJS.** Проверить синтетическую контрольную отметку из T10 на известной точке при прямом `y`, формат тайла и alpha, `Rectangle.fromDegrees(west,south,east,north)`, уровни `0..max_zoom` и частичное полярное покрытие. Для `unsupported` из T08 provider отсутствует. Для `ready` без пресетов provider ждёт допустимого выбора каналов или остаётся выключенным с предупреждением.
+- **Смена ревизии.** Несколько одновременных `409 STALE_REVISION` дают один запрос metadata, один `/styles` и одно пересоздание provider после сверки данных. Повторная ошибка, исчезнувший стиль и несовпадающие ревизии прекращают восстановление. На закреплённой версии Cesium проверить путь без HTTP-статуса: один цикл проверки, пересоздание только при смене ревизии, при прежней ревизии показать ошибку. Запросы по старому URL не повторяются.
 
 ## Совместная проверка реальных данных
 Для каждого из 10: открыть metadata, проверить CRS/bounds по известному участку или независимой ГИС (например QGIS если доступен), проверить внешний вид, pan/zoom, NoData, bands и легенду, зафиксировать latency/traffic при выбранном сценарии. Таблица `benchmarks/compatibility.csv`: filename, kind, expected, actual, status(pass/partial/unsupported/error/not_tested), evidence, reason. Не ставить pass только за получение PNG — географическое положение и значения должны быть разумны. Если реальные данные не доступны, отметить not_tested. Визуальные скрины без приватных данных либо локально.
