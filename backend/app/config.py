@@ -1,5 +1,15 @@
+import os
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ORIGINAL_DATA_DIR = PROJECT_ROOT / "data" / "original"
-OPTIMIZED_DATA_DIR = PROJECT_ROOT / "data" / "optimized"
+# Корень репозитория: .../Geoscan-Hakaton
+PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
+
+def _resolve_dir(env_var: str, default_relative: str) -> Path:
+    raw = os.getenv(env_var)
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (PROJECT_ROOT / default_relative).resolve()
+
+DATA_DIR: Path = _resolve_dir("GEORASTER_DATA_DIR", "data")
+ORIGINAL_DATA_DIR: Path = _resolve_dir("GEORASTER_ORIGINAL_DIR", "data/original")
+OPTIMIZED_DATA_DIR: Path = _resolve_dir("GEORASTER_OPTIMIZED_DIR", "data/optimized")
