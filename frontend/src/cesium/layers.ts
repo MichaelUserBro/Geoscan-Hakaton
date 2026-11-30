@@ -15,21 +15,38 @@ import {
   apiClient,
   readErrorDetail,
   stylesMatchDetails,
+  type RasterBand,
+  type RasterDetails,
   type RasterStylesResponse,
   type ReadyRasterDetails,
 } from "../services/api";
 
+export type RasterStyleSelection =
+  | { mode: "preset"; id: string }
+  | { mode: "gray"; bands: [number] }
+  | { mode: "rgb"; bands: [number, number, number] };
+
 export interface RasterLayerSelection {
   details: ReadyRasterDetails;
-  styles: RasterStylesResponse;
   signal: AbortSignal;
   reportStatus(message: string): void;
-  updateSnapshot(details: ReadyRasterDetails, styles: RasterStylesResponse): void;
+  updateAvailability(layerAvailable: boolean, canFlyTo: boolean, stylesAvailable: boolean): void;
+  updateDetails(details: RasterDetails): void;
+  updateSnapshot(details: ReadyRasterDetails, styles: RasterStylesResponse, style: RasterStyleSelection | null): void;
+}
+
+export interface RasterLayerControls {
+  connect(styles: RasterStylesResponse): void;
+  selectStyle(style: RasterStyleSelection): void;
+  setVisible(visible: boolean): void;
+  setOpacity(opacity: number): void;
+  flyTo(): void;
 }
 
 interface MountedLayer {
   layer: ImageryLayer;
   provider: UrlTemplateImageryProvider;
+  tileLoaded: boolean;
   unsubscribe(): void;
 }
 
@@ -38,6 +55,34 @@ class RasterImageryLayer extends ImageryLayer {
     // Cesium stretches the edges of the bottom layer to fill the globe.
     return false;
   }
+}
+
+class RasterImageryProvider extends UrlTemplateImageryProvider {
+  constructor(options: UrlTemplateImageryProvider.ConstructorOptions, private readonly onTileLoaded: () => void) {
+    super(options);
+  }
+
+  override requestImage(...args: Parameters<UrlTemplateImageryProvider["requestImage"]>) {
+    return super.requestImage(...args)?.then((image) => {
+      if (image) this.onTileLoaded();
+      return image;
+    });
+  }
+}
+
+export function customDataBands(details: ReadyRasterDetails, styles: RasterStylesResponse): RasterBand[] {
+  if (!styles.allow_custom_bands || !Array.isArray(details.bands)) return [];
+  return details.bands.filter((band) =>
+    band && Number.isInteger(band.index) && band.index >= 1 && band.color_interp !== "alpha"
+  );
+}
+
+function styleAvailable(style: RasterStyleSelection, details: ReadyRasterDetails, styles: RasterStylesResponse): boolean {
+  if (style.mode === "preset") return styles.items.some((preset) => preset?.id === style.id);
+
+  const bands = customDataBands(details, styles);
+  return style.bands.length === (style.mode === "gray" ? 1 : 3) &&
+    style.bands.every((index) => bands.some((band) => band.index === index));
 }
 
 function rasterRectangle(details: ReadyRasterDetails): Rectangle | undefined {
@@ -81,22 +126,35 @@ async function readTileError(cause: unknown): Promise<ApiError> {
   );
 }
 
-export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection): void {
-  const { details, styles, signal, reportStatus, updateSnapshot } = selection;
-  if (signal.aborted) return;
-
-  const styleId = details.default_style_id;
-  if (!styleId || !styles.items.some((style) => style?.id === styleId)) {
-    reportStatus(styles.items.length === 0 && styles.allow_custom_bands
-      ? "Для отображения растра нужно явно выбрать каналы."
-      : "Слой недоступен. У растра нет доступного стиля по умолчанию.");
-    return;
-  }
-
+export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection): RasterLayerControls {
+  const { details, signal, reportStatus, updateAvailability, updateDetails, updateSnapshot } = selection;
   const rasterId = details.id;
   let mounted: MountedLayer | undefined;
+  let snapshot: { details: ReadyRasterDetails; styles: RasterStylesResponse } | undefined;
+  let rectangle = rasterRectangle(details);
+  let visible = true;
+  let alpha = 1;
   let recoveryUsed = false;
+  let handlingError = false;
+  let hasMounted = false;
   let flightStarted = false;
+
+  function notifyAvailability(): void {
+    if (!signal.aborted) updateAvailability(!!mounted, !!rectangle, !!snapshot && !handlingError);
+  }
+
+  function reportTileStatus(): void {
+    if (!mounted) return;
+    reportStatus(!visible ? "Слой скрыт." : mounted.tileLoaded ? "Получен тайл растра." : "Ожидание тайлов…");
+  }
+
+  function flyTo(): void {
+    if (signal.aborted || !rectangle) return;
+    if (flightStarted) viewer.camera.cancelFlight();
+    flightStarted = true;
+    const finishFlight = () => { flightStarted = false; };
+    viewer.camera.flyTo({ destination: rectangle, complete: finishFlight, cancel: finishFlight });
+  }
 
   function removeLayer(): void {
     const previous = mounted;
@@ -104,81 +162,100 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
     if (!previous) return;
     previous.unsubscribe();
     viewer.imageryLayers.remove(previous.layer, true);
+    notifyAvailability();
   }
 
-  function mountLayer(snapshot: ReadyRasterDetails, flyTo: boolean): boolean {
-    const rectangle = rasterRectangle(snapshot);
+  function mountLayer(currentDetails: ReadyRasterDetails, style: RasterStyleSelection): void {
     if (
-      !rectangle || snapshot.min_zoom !== 0 ||
-      !Number.isInteger(snapshot.max_zoom) || snapshot.max_zoom < 0 || snapshot.max_zoom > 22
+      !rectangle || currentDetails.min_zoom !== 0 ||
+      !Number.isInteger(currentDetails.max_zoom) || currentDetails.max_zoom < 0 || currentDetails.max_zoom > 22
     ) {
       reportStatus("Слой недоступен. API вернул некорректные границы или уровни масштаба.");
-      return false;
+      return;
     }
 
+    removeLayer();
+    const styleId = style.mode === "preset" ? style.id : style.mode;
+    const bands = style.mode === "preset" ? null : style.bands.join(",");
     try {
-      const provider = new UrlTemplateImageryProvider({
+      const provider = new RasterImageryProvider({
         url: new Resource({
           url: `/api/rasters/${encodeURIComponent(rasterId)}/tiles/{z}/{x}/{y}.png`,
-          queryParameters: { style: "{rasterStyle}", rev: "{rasterRevision}" },
+          queryParameters: {
+            style: "{rasterStyle}",
+            rev: "{rasterRevision}",
+            ...(bands && { bands: "{rasterBands}" }),
+          },
           // A blob request preserves status and the JSON error body in Cesium.
           headers: { Accept: "image/png" },
         }),
         customTags: {
           rasterStyle: () => styleId,
-          rasterRevision: () => snapshot.revision,
+          rasterRevision: () => currentDetails.revision,
+          ...(bands && { rasterBands: () => bands }),
         },
         tilingScheme: new WebMercatorTilingScheme(),
         rectangle,
         tileWidth: 256,
         tileHeight: 256,
         minimumLevel: 0,
-        maximumLevel: snapshot.max_zoom,
+        maximumLevel: currentDetails.max_zoom,
         hasAlphaChannel: true,
         enablePickFeatures: false,
+      }, () => {
+        if (signal.aborted || mounted?.provider !== provider || mounted.tileLoaded) return;
+        mounted.tileLoaded = true;
+        reportTileStatus();
       });
-      const layer = new RasterImageryLayer(provider);
+      const layer = new RasterImageryLayer(provider, { show: visible, alpha });
       const unsubscribe = provider.errorEvent.addEventListener((event: TileProviderError) => {
         event.retry = false;
         if (signal.aborted || mounted?.provider !== provider) return;
+        handlingError = true;
         removeLayer();
-        void handleTileError(event.error, snapshot.revision);
+        void handleTileError(event.error, currentDetails.revision, style);
       });
-      mounted = { layer, provider, unsubscribe };
+      mounted = { layer, provider, tileLoaded: false, unsubscribe };
       viewer.imageryLayers.add(layer);
 
-      if (flyTo) {
-        flightStarted = true;
-        const finishFlight = () => { flightStarted = false; };
-        viewer.camera.flyTo({ destination: rectangle, complete: finishFlight, cancel: finishFlight });
-      }
-      reportStatus("Растровый слой подключён.");
-      return true;
+      if (!hasMounted) flyTo();
+      hasMounted = true;
+      notifyAvailability();
+      reportTileStatus();
     } catch {
       removeLayer();
       reportStatus("Не удалось подключить растровый слой.");
-      return false;
     }
   }
 
-  async function handleTileError(cause: unknown, failedRevision: string): Promise<void> {
-    const error = await readTileError(cause);
-    if (signal.aborted) return;
-
-    if (recoveryUsed) {
-      reportStatus(`Слой недоступен после восстановления. ${error.message}`);
-      return;
-    }
-    if (error.status !== null && !error.isStaleRevision) {
-      reportStatus(`Слой недоступен. ${error.message}`);
-      return;
-    }
-
-    recoveryUsed = true;
-    reportStatus("Ошибка загрузки тайла. Проверка ревизии растра…");
+  async function handleTileError(cause: unknown, failedRevision: string, style: RasterStyleSelection): Promise<void> {
     try {
+      const error = await readTileError(cause);
+      if (signal.aborted) return;
+
+      const checkRevision = error.status === null || error.isStaleRevision;
+      if (checkRevision) snapshot = undefined;
+      if (recoveryUsed) {
+        reportStatus(`Слой недоступен после восстановления. ${error.message}`);
+        return;
+      }
+      if (!checkRevision) {
+        reportStatus(`Слой недоступен. ${error.message}`);
+        return;
+      }
+
+      recoveryUsed = true;
+      reportStatus("Ошибка загрузки тайла. Проверка ревизии растра…");
       const [updatedDetails, updatedStyles] = await Promise.all([
-        apiClient.getRasterDetails(rasterId, signal),
+        apiClient.getRasterDetails(rasterId, signal).then((updated) => {
+          if (!signal.aborted && updated?.id === rasterId &&
+            (updated.status === "ready" || updated.status === "unsupported")) {
+            rectangle = updated.status === "ready" ? rasterRectangle(updated) : undefined;
+            updateDetails(updated);
+            notifyAvailability();
+          }
+          return updated;
+        }),
         apiClient.getRasterStyles(rasterId, signal),
       ]);
       if (signal.aborted) return;
@@ -198,18 +275,26 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
         reportStatus(`Слой недоступен. Ревизия растра не изменилась. ${error.message}`);
         return;
       }
-      if (!updatedStyles.items.some((style) => style?.id === styleId)) {
-        reportStatus("Слой недоступен. Выбранный стиль исчез из обновлённого каталога стилей.");
+      snapshot = { details: updatedDetails, styles: updatedStyles };
+      if (!styleAvailable(style, updatedDetails, updatedStyles)) {
+        updateSnapshot(updatedDetails, updatedStyles, null);
+        reportStatus(style.mode === "preset"
+          ? "Выбранный пресет больше недоступен после обновления ревизии."
+          : "Выбранная комбинация каналов больше недоступна после обновления ревизии.");
         return;
       }
 
-      if (mountLayer(updatedDetails, false)) updateSnapshot(updatedDetails, updatedStyles);
+      updateSnapshot(updatedDetails, updatedStyles, style);
+      mountLayer(updatedDetails, style);
     } catch (refreshError) {
       if (signal.aborted) return;
       const reason = refreshError instanceof ApiError
         ? refreshError.message
         : "Не удалось обновить метаданные и стили растра.";
       reportStatus(`Слой недоступен. ${reason}`);
+    } finally {
+      handlingError = false;
+      notifyAvailability();
     }
   }
 
@@ -218,5 +303,43 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
     if (flightStarted) viewer.camera.cancelFlight();
   }, { once: true });
 
-  mountLayer(details, true);
+  notifyAvailability();
+  return {
+    connect(styles) {
+      if (signal.aborted || snapshot || handlingError) return;
+      snapshot = { details, styles };
+      const defaultStyle: RasterStyleSelection | null = details.default_style_id
+        ? { mode: "preset", id: details.default_style_id }
+        : null;
+      if (defaultStyle && styleAvailable(defaultStyle, details, styles)) {
+        updateSnapshot(details, styles, defaultStyle);
+        mountLayer(details, defaultStyle);
+      } else {
+        updateSnapshot(details, styles, null);
+        if (styles.items.length) reportStatus("Выберите стиль для отображения растра.");
+        else if (customDataBands(details, styles).length) reportStatus("Выберите каналы для отображения растра.");
+        else reportStatus("Для растра нет доступных способов визуализации.");
+      }
+      notifyAvailability();
+    },
+    selectStyle(style) {
+      if (signal.aborted || handlingError || !snapshot) return;
+      if (!styleAvailable(style, snapshot.details, snapshot.styles)) return;
+      mountLayer(snapshot.details, style);
+    },
+    setVisible(value) {
+      if (signal.aborted || !mounted) return;
+      visible = value;
+      mounted.layer.show = visible;
+      viewer.scene.requestRender();
+      reportTileStatus();
+    },
+    setOpacity(value) {
+      if (signal.aborted || !mounted) return;
+      alpha = value;
+      mounted.layer.alpha = alpha;
+      viewer.scene.requestRender();
+    },
+    flyTo,
+  };
 }
