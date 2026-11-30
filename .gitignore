@@ -1,0 +1,33 @@
+# Python / JS
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+# Data, derived outputs, secrets
+/data/
+*.tif
+*.tiff
+*.TIF
+*.TIFF
+*.aux.xml
+*.ovr
+*.msk
+*.tfw
+*.zip
+.env
+.env.*
+!.env.example
+*.log
+# IDE/OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+# Non-public benchmark artifacts
+/benchmarks/private/
