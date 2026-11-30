@@ -2,8 +2,9 @@
 Не отмечать готовность без фактических проверок и SHA. Условные пункты помечать N/A с причиной. Владелец записи обновляет свой блок после согласования, чтобы не конфликтовать с другими. До 17:00 нет ответов заказчика.
 
 ## 30 ноября
-- [ ] INIT Mikle: main, docs, .gitignore, общий SHA, роли.
-- [ ] INIT-02: согласованный API v1 и ADR-17–26 в общем SHA.
+- [x] INIT Mikle: main, docs, .gitignore, роли и общая база `c88036d`. Передача примеров API Федосу отдельно не подтверждена.
+- [x] INIT-01 — каркас `70c0b60`. Подтверждены `npm ci`, `typecheck`, `build`, запуск backend и ответ `/api/health` напрямую и через Vite dev и preview.
+- [x] INIT-02 — согласованный API v1 и ADR-17–26 в `c88036d`.
 - [ ] F-01 Cesium offline, typecheck/build.
 - [ ] B-01 Python imports, health, исходная инвентаризация и запись HANDOFF.
 - [ ] Встреча: CUSTOMER_QUESTIONS и DECISIONS обновлены.
