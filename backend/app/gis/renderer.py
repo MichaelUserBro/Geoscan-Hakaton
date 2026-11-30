@@ -1,7 +1,7 @@
 import struct
 import zlib
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Optional
 
 import numpy as np
 import rasterio
@@ -10,12 +10,62 @@ from rio_tiler.errors import TileOutsideBounds
 from rio_tiler.io import Reader
 
 from app.config import GDAL_CACHE_MAX_MB
+from app.models.rasters import ColormapName, StyleMode
 
-RenderMode = Literal["rgb", "gray"]
+RenderMode = StyleMode
 
 
 class TileRenderError(Exception):
     """Ошибка чтения или рендера тайла из GeoTIFF."""
+
+
+def _build_lut(stops: list[tuple[float, tuple[int, int, int]]]) -> np.ndarray:
+    positions = np.array([p for p, _ in stops], dtype=np.float64)
+    grid = np.linspace(0.0, 1.0, 256, dtype=np.float64)
+    lut = np.empty((256, 3), dtype=np.uint8)
+    for ch in range(3):
+        values = np.array([rgb[ch] for _, rgb in stops], dtype=np.float64)
+        lut[:, ch] = np.rint(np.interp(grid, positions, values)).astype(np.uint8)
+    return lut
+
+
+COLORMAP_LUTS: dict[ColormapName, np.ndarray] = {
+    "viridis": _build_lut(
+        [
+            (0.00, (68, 1, 84)),
+            (0.14, (72, 40, 120)),
+            (0.28, (62, 74, 137)),
+            (0.42, (49, 104, 142)),
+            (0.56, (38, 130, 142)),
+            (0.70, (53, 183, 121)),
+            (0.85, (144, 215, 67)),
+            (1.00, (253, 231, 37)),
+        ]
+    ),
+    "terrain": _build_lut(
+        [
+            (0.00, (51, 51, 153)),
+            (0.15, (0, 152, 254)),
+            (0.30, (0, 202, 105)),
+            (0.50, (245, 244, 154)),
+            (0.70, (169, 125, 84)),
+            (0.85, (132, 92, 85)),
+            (1.00, (255, 255, 255)),
+        ]
+    ),
+    "inferno": _build_lut(
+        [
+            (0.00, (0, 0, 4)),
+            (0.14, (40, 11, 84)),
+            (0.28, (101, 21, 110)),
+            (0.42, (159, 42, 99)),
+            (0.56, (212, 72, 66)),
+            (0.70, (245, 125, 21)),
+            (0.85, (250, 193, 39)),
+            (1.00, (252, 255, 164)),
+        ]
+    ),
+}
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -30,7 +80,7 @@ def encode_rgba_png(rgba: np.ndarray) -> bytes:
 
     height, width, _ = rgba.shape
     raw = np.empty((height, width * 4 + 1), dtype=np.uint8)
-    raw[:, 0] = 0  # PNG filter type 0 (None)
+    raw[:, 0] = 0
     raw[:, 1:] = rgba.reshape(height, width * 4)
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
@@ -69,9 +119,10 @@ def _scale_band_to_uint8(
         return np.where(valid, 128, 0).astype(np.uint8)
 
     vals = band.astype(np.float32, copy=False)
-    scaled = np.where(valid, (vals - lo) / (hi - lo), 0.0)
-    scaled = np.clip(scaled, 0.0, 1.0)
-    return np.rint(scaled * 255.0).astype(np.uint8)
+    safe_vals = np.where(valid, vals, lo)
+    scaled = np.clip((safe_vals - lo) / (hi - lo), 0.0, 1.0)
+    out = np.rint(scaled * 255.0).astype(np.uint8)
+    return np.where(valid, out, 0).astype(np.uint8)
 
 
 def _alpha_to_uint8(alpha_band: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -85,6 +136,18 @@ def _alpha_to_uint8(alpha_band: np.ndarray, valid: np.ndarray) -> np.ndarray:
     return np.rint(scaled).astype(np.uint8)
 
 
+def _palette_to_lut(cmap: dict[int, tuple[int, int, int, int]]) -> np.ndarray:
+    lut = np.zeros((256, 4), dtype=np.uint8)
+    for key, rgba_val in cmap.items():
+        if 0 <= key <= 255:
+            if len(rgba_val) == 4:
+                lut[key] = rgba_val
+            else:
+                lut[key, :3] = rgba_val[:3]
+                lut[key, 3] = 255
+    return lut
+
+
 def render_tile(
     path: Path,
     z: int,
@@ -94,16 +157,25 @@ def render_tile(
     bands: tuple[int, ...],
     alpha_band: Optional[int] = None,
     stretch: Optional[list[Optional[tuple[float, float]]]] = None,
+    colormap: Optional[ColormapName] = None,
     tilesize: int = 256,
 ) -> bytes:
     read_indexes = bands + ((alpha_band,) if alpha_band is not None else ())
+    palette_map: Optional[dict[int, tuple[int, int, int, int]]] = None
 
     try:
         with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MAX_MB):
             with Reader(str(path)) as src:
+                if mode == "palette":
+                    try:
+                        palette_map = src.dataset.colormap(bands[0])
+                    except ValueError as exc:
+                        raise TileRenderError("У растра отсутствует таблица палитры.") from exc
                 img = src.tile(x, y, z, tilesize=tilesize, indexes=read_indexes)
     except TileOutsideBounds:
         return TRANSPARENT_TILE_PNG
+    except TileRenderError:
+        raise
     except RasterioError as exc:
         raise TileRenderError("Не удалось прочитать блок растра для тайла.") from exc
 
@@ -136,11 +208,30 @@ def render_tile(
     if not np.any(final_alpha):
         return TRANSPARENT_TILE_PNG
 
+    if mode == "palette":
+        assert palette_map is not None
+        lut = _palette_to_lut(palette_map)
+        indices = np.where(valid, np.clip(data_bands[0], 0, 255), 0).astype(np.uint8)
+        rgba = lut[indices].copy()
+        combined_alpha = (
+            (rgba[:, :, 3].astype(np.uint16) * final_alpha.astype(np.uint16)) // 255
+        ).astype(np.uint8)
+        rgba[:, :, 3] = np.where(valid, combined_alpha, 0).astype(np.uint8)
+        if not np.any(rgba[:, :, 3]):
+            return TRANSPARENT_TILE_PNG
+        return encode_rgba_png(rgba)
+
     rgba = np.empty((tilesize, tilesize, 4), dtype=np.uint8)
     if mode == "rgb":
         for ch in range(3):
             st = stretch[ch] if stretch and ch < len(stretch) else None
             rgba[:, :, ch] = _scale_band_to_uint8(data_bands[ch], valid, st)
+    elif mode == "color":
+        st = stretch[0] if stretch else None
+        scaled = _scale_band_to_uint8(data_bands[0], valid, st)
+        lut = COLORMAP_LUTS[colormap or "viridis"]
+        colored = lut[scaled]
+        rgba[:, :, :3] = np.where(valid[:, :, None], colored, 0)
     else:
         st = stretch[0] if stretch else None
         gray = _scale_band_to_uint8(data_bands[0], valid, st)

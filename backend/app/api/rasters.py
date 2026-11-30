@@ -1,8 +1,17 @@
 from fastapi import APIRouter, Request
 
 from app.gis.metadata import RasterReadError
-from app.models.rasters import ErrorCode, RasterDetails, RasterListResponse
-from app.services.catalog import RasterCatalog, RasterNotFoundError
+from app.models.rasters import (
+    ErrorCode,
+    RasterDetails,
+    RasterListResponse,
+    RasterStylesResponse,
+)
+from app.services.catalog import (
+    RasterCatalog,
+    RasterNotFoundError,
+    UnsupportedRasterError,
+)
 
 router = APIRouter(prefix="/api/rasters", tags=["rasters"])
 
@@ -32,5 +41,18 @@ def get_raster_details(raster_id: str, request: Request) -> RasterDetails:
         return catalog.get_details(raster_id)
     except RasterNotFoundError as exc:
         raise APIError(404, "RASTER_NOT_FOUND", str(exc)) from exc
+    except RasterReadError as exc:
+        raise APIError(422, "READ_FAILED", str(exc)) from exc
+
+
+@router.get("/{raster_id}/styles", response_model=RasterStylesResponse)
+def get_raster_styles(raster_id: str, request: Request) -> RasterStylesResponse:
+    catalog = _get_catalog(request)
+    try:
+        return catalog.get_styles(raster_id)
+    except RasterNotFoundError as exc:
+        raise APIError(404, "RASTER_NOT_FOUND", str(exc)) from exc
+    except UnsupportedRasterError as exc:
+        raise APIError(422, "UNSUPPORTED_RASTER", str(exc)) from exc
     except RasterReadError as exc:
         raise APIError(422, "READ_FAILED", str(exc)) from exc

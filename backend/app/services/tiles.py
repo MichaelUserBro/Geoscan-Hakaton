@@ -3,13 +3,9 @@ from typing import Optional
 
 from app.config import MAX_CONCURRENT_RENDERS, RENDER_ACQUIRE_TIMEOUT_S
 from app.gis.metadata import RasterReadError
-from app.gis.renderer import RenderMode, TileRenderError, render_tile
-from app.models.rasters import RasterDetails
-from app.services.catalog import RasterCatalog
-
-
-class UnsupportedRasterError(Exception):
-    """Растр имеет статус unsupported."""
+from app.gis.renderer import RenderMode, render_tile
+from app.models.rasters import ColormapName, RasterDetails, RasterStylesResponse
+from app.services.catalog import RasterCatalog, UnsupportedRasterError
 
 
 class StaleRevisionError(Exception):
@@ -31,7 +27,9 @@ class TileBusyError(Exception):
 def _parse_bands(bands_param: str, band_count: int) -> tuple[int, ...]:
     parts = [p.strip() for p in bands_param.split(",")]
     if not parts or any(not p.isdigit() for p in parts):
-        raise InvalidStyleError("Параметр bands должен содержать целые номера каналов через запятую.")
+        raise InvalidStyleError(
+            "Параметр bands должен содержать целые номера каналов через запятую."
+        )
     indexes = tuple(int(p) for p in parts)
     if any(idx < 1 or idx > band_count for idx in indexes):
         raise InvalidStyleError("Индекс канала выходит за пределы числа каналов растра.")
@@ -49,54 +47,74 @@ def _find_alpha_band(details: RasterDetails, selected: tuple[int, ...]) -> Optio
 
 def _resolve_style(
     details: RasterDetails,
+    styles: RasterStylesResponse,
     style: Optional[str],
     bands_param: Optional[str],
-) -> tuple[RenderMode, tuple[int, ...], Optional[int]]:
+) -> tuple[
+    RenderMode,
+    tuple[int, ...],
+    Optional[int],
+    Optional[list[Optional[tuple[float, float]]]],
+    Optional[ColormapName],
+]:
     band_count = details.band_count or 0
     if band_count <= 0 or not details.bands:
         raise InvalidStyleError("У растра отсутствуют доступные каналы.")
 
-    effective_style = style if style is not None else details.default_style_id
+    effective_style = style if style is not None else styles.default_style_id
     if not effective_style:
         raise InvalidStyleError("Стиль не указан и у растра нет стиля по умолчанию.")
 
     # Ручной выбор каналов (?style=gray&bands=2 или ?style=rgb&bands=3,2,1)
     if bands_param is not None:
+        if not styles.allow_custom_bands:
+            raise InvalidStyleError("Ручной выбор каналов недоступен для этого растра.")
         if effective_style not in ("rgb", "gray"):
-            raise InvalidStyleError("При передаче bands разрешены только стили rgb и gray.")
+            raise InvalidStyleError(
+                "При передаче bands разрешены только стили rgb и gray."
+            )
         indexes = _parse_bands(bands_param, band_count)
         expected_len = 3 if effective_style == "rgb" else 1
         if len(indexes) != expected_len:
             raise InvalidStyleError(
                 f"Для стиля {effective_style} требуется ровно {expected_len} канал(а)."
             )
-        alpha_band = _find_alpha_band(details, indexes)
-        return effective_style, indexes, alpha_band
 
-    # Пресеты базового B-03 (расширяется в B-04 через classifier/styles)
-    if effective_style == "rgb":
-        by_ci = {b.color_interp: b.index for b in details.bands if b.color_interp}
-        if not {"red", "green", "blue"}.issubset(by_ci):
-            raise InvalidStyleError("Стиль rgb недоступен для данного растра без явного bands.")
-        indexes = (by_ci["red"], by_ci["green"], by_ci["blue"])
-        alpha_band = _find_alpha_band(details, indexes)
-        return "rgb", indexes, alpha_band
+        band_map = {b.index: b for b in details.bands}
+        stretch_list: list[Optional[tuple[float, float]]] = []
+        for idx in indexes:
+            b = band_map[idx]
+            if b.dtype == "uint8" and b.stretch == [0.0, 255.0]:
+                stretch_list.append(None)
+            elif b.stretch is not None:
+                stretch_list.append((b.stretch[0], b.stretch[1]))
+            else:
+                stretch_list.append(None)
 
-    if effective_style == "gray":
-        non_alpha = [b.index for b in details.bands if b.color_interp != "alpha"]
-        if not non_alpha:
-            raise InvalidStyleError("Нет пригодного канала для стиля gray.")
-        indexes = (non_alpha[0],)
         alpha_band = _find_alpha_band(details, indexes)
-        return "gray", indexes, alpha_band
+        mode: RenderMode = "rgb" if effective_style == "rgb" else "gray"
+        return mode, indexes, alpha_band, stretch_list, None
 
-    raise InvalidStyleError("Неизвестный или неподдерживаемый стиль визуализации.")
+    # Выбор готового пресета из /styles
+    preset = next((item for item in styles.items if item.id == effective_style), None)
+    if preset is None:
+        raise InvalidStyleError("Неизвестный или неподдерживаемый стиль визуализации.")
+
+    indexes = tuple(preset.bands)
+    stretch_list_preset: Optional[list[Optional[tuple[float, float]]]] = None
+    if preset.stretch is not None:
+        stretch_list_preset = [(pair[0], pair[1]) for pair in preset.stretch]
+
+    alpha_band = _find_alpha_band(details, indexes)
+    return preset.mode, indexes, alpha_band, stretch_list_preset, preset.colormap
 
 
 def _validate_xyz(z: int, x: int, y: int, max_zoom: int) -> None:
     effective_max_z = min(max_zoom, 22)
     if z < 0 or z > effective_max_z:
-        raise InvalidTileError(f"Уровень zoom должен быть в диапазоне 0..{effective_max_z}.")
+        raise InvalidTileError(
+            f"Уровень zoom должен быть в диапазоне 0..{effective_max_z}."
+        )
     limit = 1 << z
     if x < 0 or x >= limit or y < 0 or y >= limit:
         raise InvalidTileError("Координаты x/y выходят за пределы уровня zoom.")
@@ -128,7 +146,7 @@ class TileService:
             raise RasterReadError(entry.read_error or "Метаданные растра нечитаемы.")
 
         details = entry.details
-        if details.status != "ready":
+        if details.status != "ready" or entry.styles is None:
             raise UnsupportedRasterError(
                 details.error.message if details.error else "Растр не поддерживается."
             )
@@ -138,19 +156,15 @@ class TileService:
 
         max_zoom = details.max_zoom if details.max_zoom is not None else 0
         _validate_xyz(z, x, y, max_zoom)
-        mode, band_indexes, alpha_band = _resolve_style(details, style, bands)
-
-        stretch = None
-        if details.bands:
-            stretch_map = {
-                b.index: (tuple(b.stretch) if b.stretch else None)
-                for b in details.bands
-            }
-            stretch = [stretch_map.get(idx) for idx in band_indexes]
+        mode, band_indexes, alpha_band, stretch, colormap = _resolve_style(
+            details, entry.styles, style, bands
+        )
 
         acquired = self._semaphore.acquire(timeout=self._acquire_timeout_s)
         if not acquired:
-            raise TileBusyError("Сервер занят генерацией других тайлов, повторите запрос.")
+            raise TileBusyError(
+                "Сервер занят генерацией других тайлов, повторите запрос."
+            )
 
         try:
             return render_tile(
@@ -162,6 +176,7 @@ class TileService:
                 bands=band_indexes,
                 alpha_band=alpha_band,
                 stretch=stretch,
+                colormap=colormap,
                 tilesize=256,
             )
         finally:
