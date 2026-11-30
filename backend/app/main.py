@@ -10,13 +10,21 @@ from app.api.rasters import APIError, router as rasters_router
 from app.models.rasters import ErrorCode, ErrorDetail, ErrorResponse
 from app.services.catalog import RasterCatalog
 
+from app.api.tiles import router as tiles_router
+from app.config import MAX_CONCURRENT_RENDERS, RENDER_ACQUIRE_TIMEOUT_S
+from app.services.tiles import TileService
+
 
 def _error_response(status_code: int, code: ErrorCode, message: str) -> JSONResponse:
     payload = ErrorResponse(error=ErrorDetail(code=code, message=message))
     return JSONResponse(status_code=status_code, content=payload.model_dump())
 
 
-def create_app(original_dir: Optional[Path] = None) -> FastAPI:
+def create_app(
+    original_dir: Optional[Path] = None,
+    max_concurrent_renders: int = MAX_CONCURRENT_RENDERS,
+    render_acquire_timeout_s: float = RENDER_ACQUIRE_TIMEOUT_S,
+) -> FastAPI:
     app = FastAPI(
         title="GeoRaster API",
         version="1.0.0",
@@ -24,6 +32,15 @@ def create_app(original_dir: Optional[Path] = None) -> FastAPI:
         redoc_url=None,
         openapi_url="/openapi.json",
     )
+
+    catalog = RasterCatalog(original_dir=original_dir)
+    app.state.catalog = catalog
+    app.state.tile_service = TileService(
+        catalog=catalog,
+        max_concurrent_renders=max_concurrent_renders,
+        acquire_timeout_s=render_acquire_timeout_s,
+    )
+
     app.state.catalog = RasterCatalog(original_dir=original_dir)
 
     @app.exception_handler(APIError)
@@ -59,6 +76,7 @@ def create_app(original_dir: Optional[Path] = None) -> FastAPI:
         return {"status": "ok", "api_version": 1}
 
     app.include_router(rasters_router)
+    app.include_router(tiles_router)
     return app
 
 

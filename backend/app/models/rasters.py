@@ -78,3 +78,29 @@ class RasterDetails(BaseModel):
     default_style_id: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
     error: Optional[ErrorDetail] = None
+
+StyleMode = Literal["rgb", "gray", "color", "palette"]
+ColormapName = Literal["viridis", "terrain", "inferno"]
+
+
+class StyleLegend(BaseModel):
+    min: float
+    max: float
+    unit: Optional[str] = None
+
+
+class StyleItem(BaseModel):
+    id: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    mode: StyleMode
+    bands: list[int] = Field(min_length=1, max_length=3)
+    stretch: Optional[list[list[float]]] = None
+    colormap: Optional[ColormapName] = None
+    legend: Optional[StyleLegend] = None
+
+
+class RasterStylesResponse(BaseModel):
+    default_style_id: Optional[str] = None
+    items: list[StyleItem] = Field(default_factory=list)
+    allow_custom_bands: bool
+    revision: str

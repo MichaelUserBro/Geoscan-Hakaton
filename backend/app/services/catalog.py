@@ -5,10 +5,11 @@ from pathlib import Path
 from typing import Optional
 
 from app.config import ORIGINAL_DATA_DIR
-from app.gis.metadata import RasterReadError, read_raster_metadata
+from app.gis.metadata import RasterReadError, read_raster_bundle
 from app.models.rasters import (
     ErrorDetail,
     RasterDetails,
+    RasterStylesResponse,
     RasterSummary,
 )
 
@@ -20,6 +21,10 @@ class RasterNotFoundError(Exception):
     """Запрошенный ID отсутствует в каталоге."""
 
 
+class UnsupportedRasterError(Exception):
+    """Растр имеет статус unsupported."""
+
+
 @dataclass(frozen=True)
 class CatalogEntry:
     raster_id: str
@@ -27,6 +32,7 @@ class CatalogEntry:
     path: Path
     revision: Optional[str]
     details: Optional[RasterDetails]
+    styles: Optional[RasterStylesResponse]
     summary: RasterSummary
     read_error: Optional[str] = None
 
@@ -163,12 +169,13 @@ class RasterCatalog:
                 path=path,
                 revision=None,
                 details=None,
+                styles=None,
                 summary=summary,
                 read_error=err_msg,
             )
 
         try:
-            details = read_raster_metadata(
+            details, styles = read_raster_bundle(
                 path=path,
                 raster_id=raster_id,
                 revision=revision,
@@ -180,6 +187,7 @@ class RasterCatalog:
                 path=path,
                 revision=revision,
                 details=details,
+                styles=styles,
                 summary=_summary_from_details(details),
             )
         except RasterReadError as exc:
@@ -201,6 +209,7 @@ class RasterCatalog:
                 path=path,
                 revision=revision,
                 details=None,
+                styles=None,
                 summary=summary,
                 read_error=err_msg,
             )
@@ -233,3 +242,15 @@ class RasterCatalog:
         if entry.details is None:
             raise RasterReadError(entry.read_error or "Метаданные растра нечитаемы.")
         return entry.details
+
+    def get_styles(self, raster_id: str) -> RasterStylesResponse:
+        entry = self.resolve(raster_id)
+        if entry.details is None:
+            raise RasterReadError(entry.read_error or "Метаданные растра нечитаемы.")
+        if entry.details.status != "ready" or entry.styles is None:
+            raise UnsupportedRasterError(
+                entry.details.error.message
+                if entry.details.error
+                else "Растр не поддерживается."
+            )
+        return entry.styles
