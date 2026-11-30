@@ -1,0 +1,4 @@
+run_id,scenario,sha,load_event_end_ms,first_globe_draw_ms,idle_frames,idle_duration_s,idle_fps,moving_frames,moving_duration_s,moving_fps,local_http_requests,cesium_resource_requests,app_external_attempts,environment_external_blocked,api_requests,console_errors,resource_errors
+F-01.4-1,base_globe,5b371ed,299.3,395.6,481,4.007,120.04,554,4.620,119.91,31,28,0,1,0,0,0
+F-01.4-2,base_globe,5b371ed,285.0,379.5,480,4.003,119.90,560,4.665,120.05,31,28,0,1,0,0,0
+F-01.4-3,base_globe,5b371ed,282.9,373.4,481,4.005,120.11,554,4.614,120.07,31,28,0,1,0,0,0

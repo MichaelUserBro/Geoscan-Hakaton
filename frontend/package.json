@@ -17,6 +17,7 @@
   },
   "devDependencies": {
     "typescript": "^7.0.2",
-    "vite": "^8.4.0"
+    "vite": "^8.4.0",
+    "vite-plugin-static-copy": "4.1.1"
   }
 }
