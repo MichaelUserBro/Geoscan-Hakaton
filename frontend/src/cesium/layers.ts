@@ -7,6 +7,7 @@ import {
   UrlTemplateImageryProvider,
   WebMercatorProjection,
   WebMercatorTilingScheme,
+  type Request,
   type TileProviderError,
   type Viewer,
 } from "cesium";
@@ -17,6 +18,7 @@ import {
   stylesMatchDetails,
   type RasterBand,
   type RasterDetails,
+  type RasterStyle,
   type RasterStylesResponse,
   type ReadyRasterDetails,
 } from "../services/api";
@@ -26,13 +28,24 @@ export type RasterStyleSelection =
   | { mode: "gray"; bands: [number] }
   | { mode: "rgb"; bands: [number, number, number] };
 
+export type AppliedRasterStyle = RasterStyle | Exclude<RasterStyleSelection, { mode: "preset" }>;
+export type RasterLayerStatusKind = "info" | "loading" | "warning" | "error";
+
+export interface RasterDisplaySettings {
+  style: RasterStyleSelection | null;
+  visible: boolean;
+  opacity: number;
+}
+
 export interface RasterLayerSelection {
   details: ReadyRasterDetails;
+  settings: RasterDisplaySettings;
   signal: AbortSignal;
-  reportStatus(message: string): void;
+  reportStatus(kind: RasterLayerStatusKind, message: string): void;
   updateAvailability(layerAvailable: boolean, canFlyTo: boolean, stylesAvailable: boolean): void;
   updateDetails(details: RasterDetails): void;
   updateSnapshot(details: ReadyRasterDetails, styles: RasterStylesResponse, style: RasterStyleSelection | null): void;
+  updateAppliedStyle(style: AppliedRasterStyle | null): void;
 }
 
 export interface RasterLayerControls {
@@ -45,7 +58,7 @@ export interface RasterLayerControls {
 
 interface MountedLayer {
   layer: ImageryLayer;
-  provider: UrlTemplateImageryProvider;
+  provider: RasterImageryProvider;
   tileLoaded: boolean;
   unsubscribe(): void;
 }
@@ -58,15 +71,31 @@ class RasterImageryLayer extends ImageryLayer {
 }
 
 class RasterImageryProvider extends UrlTemplateImageryProvider {
+  private readonly pendingRequests = new Set<Request>();
+
   constructor(options: UrlTemplateImageryProvider.ConstructorOptions, private readonly onTileLoaded: () => void) {
     super(options);
   }
 
   override requestImage(...args: Parameters<UrlTemplateImageryProvider["requestImage"]>) {
-    return super.requestImage(...args)?.then((image) => {
+    const pending = super.requestImage(...args);
+    if (!pending) return undefined;
+    const request = args[3];
+    if (request) this.pendingRequests.add(request);
+    return pending.then((image) => {
       if (image) this.onTileLoaded();
       return image;
+    }).finally(() => {
+      if (request) this.pendingRequests.delete(request);
     });
+  }
+
+  cancelPendingRequests(): void {
+    for (const request of this.pendingRequests) {
+      // Cesium's scheduler consumes this cancellation on its next update.
+      if ("cancel" in request && typeof request.cancel === "function") request.cancel();
+    }
+    this.pendingRequests.clear();
   }
 }
 
@@ -77,12 +106,17 @@ export function customDataBands(details: ReadyRasterDetails, styles: RasterStyle
   );
 }
 
-function styleAvailable(style: RasterStyleSelection, details: ReadyRasterDetails, styles: RasterStylesResponse): boolean {
-  if (style.mode === "preset") return styles.items.some((preset) => preset?.id === style.id);
+function resolveAppliedStyle(
+  style: RasterStyleSelection,
+  details: ReadyRasterDetails,
+  styles: RasterStylesResponse,
+): AppliedRasterStyle | undefined {
+  if (style.mode === "preset") return styles.items.find((preset) => preset?.id === style.id);
 
   const bands = customDataBands(details, styles);
-  return style.bands.length === (style.mode === "gray" ? 1 : 3) &&
-    style.bands.every((index) => bands.some((band) => band.index === index));
+  if (style.bands.length === (style.mode === "gray" ? 1 : 3) &&
+    style.bands.every((index) => bands.some((band) => band.index === index))) return style;
+  return undefined;
 }
 
 function rasterRectangle(details: ReadyRasterDetails): Rectangle | undefined {
@@ -127,13 +161,11 @@ async function readTileError(cause: unknown): Promise<ApiError> {
 }
 
 export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection): RasterLayerControls {
-  const { details, signal, reportStatus, updateAvailability, updateDetails, updateSnapshot } = selection;
+  const { details, settings, signal, reportStatus, updateAvailability, updateDetails, updateSnapshot, updateAppliedStyle } = selection;
   const rasterId = details.id;
   let mounted: MountedLayer | undefined;
   let snapshot: { details: ReadyRasterDetails; styles: RasterStylesResponse } | undefined;
   let rectangle = rasterRectangle(details);
-  let visible = true;
-  let alpha = 1;
   let recoveryUsed = false;
   let handlingError = false;
   let hasMounted = false;
@@ -145,7 +177,9 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
 
   function reportTileStatus(): void {
     if (!mounted) return;
-    reportStatus(!visible ? "Слой скрыт." : mounted.tileLoaded ? "Получен тайл растра." : "Ожидание тайлов…");
+    if (!settings.visible) reportStatus("info", "Слой скрыт.");
+    else if (mounted.tileLoaded) reportStatus("info", "Получен тайл растра.");
+    else reportStatus("loading", "Ожидание тайлов…");
   }
 
   function flyTo(): void {
@@ -161,20 +195,26 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
     mounted = undefined;
     if (!previous) return;
     previous.unsubscribe();
-    viewer.imageryLayers.remove(previous.layer, true);
+    previous.provider.cancelPendingRequests();
+    if (!viewer.imageryLayers.remove(previous.layer, true) && !previous.layer.isDestroyed()) {
+      previous.layer.destroy();
+    }
+    updateAppliedStyle(null);
     notifyAvailability();
   }
 
-  function mountLayer(currentDetails: ReadyRasterDetails, style: RasterStyleSelection): void {
+  function mountLayer(currentDetails: ReadyRasterDetails, applied: AppliedRasterStyle): void {
+    if (signal.aborted) return;
     if (
       !rectangle || currentDetails.min_zoom !== 0 ||
       !Number.isInteger(currentDetails.max_zoom) || currentDetails.max_zoom < 0 || currentDetails.max_zoom > 22
     ) {
-      reportStatus("Слой недоступен. API вернул некорректные границы или уровни масштаба.");
+      reportStatus("error", "Слой недоступен. API вернул некорректные границы или уровни масштаба.");
       return;
     }
 
     removeLayer();
+    const style: RasterStyleSelection = "id" in applied ? { mode: "preset", id: applied.id } : applied;
     const styleId = style.mode === "preset" ? style.id : style.mode;
     const bands = style.mode === "preset" ? null : style.bands.join(",");
     try {
@@ -207,7 +247,7 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
         mounted.tileLoaded = true;
         reportTileStatus();
       });
-      const layer = new RasterImageryLayer(provider, { show: visible, alpha });
+      const layer = new RasterImageryLayer(provider, { show: settings.visible, alpha: settings.opacity });
       const unsubscribe = provider.errorEvent.addEventListener((event: TileProviderError) => {
         event.retry = false;
         if (signal.aborted || mounted?.provider !== provider) return;
@@ -220,15 +260,17 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
 
       if (!hasMounted) flyTo();
       hasMounted = true;
+      updateAppliedStyle(applied);
       notifyAvailability();
       reportTileStatus();
     } catch {
       removeLayer();
-      reportStatus("Не удалось подключить растровый слой.");
+      reportStatus("error", "Не удалось подключить растровый слой.");
     }
   }
 
   async function handleTileError(cause: unknown, failedRevision: string, style: RasterStyleSelection): Promise<void> {
+    let refresh: AbortController | undefined;
     try {
       const error = await readTileError(cause);
       if (signal.aborted) return;
@@ -236,63 +278,67 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
       const checkRevision = error.status === null || error.isStaleRevision;
       if (checkRevision) snapshot = undefined;
       if (recoveryUsed) {
-        reportStatus(`Слой недоступен после восстановления. ${error.message}`);
+        reportStatus("error", `Слой недоступен после восстановления. ${error.message}`);
         return;
       }
       if (!checkRevision) {
-        reportStatus(`Слой недоступен. ${error.message}`);
+        reportStatus("error", `Слой недоступен. ${error.message}`);
         return;
       }
 
       recoveryUsed = true;
-      reportStatus("Ошибка загрузки тайла. Проверка ревизии растра…");
+      reportStatus("loading", "Ошибка загрузки тайла. Проверка ревизии растра…");
+      refresh = new AbortController();
+      const refreshSignal = AbortSignal.any([signal, refresh.signal]);
       const [updatedDetails, updatedStyles] = await Promise.all([
-        apiClient.getRasterDetails(rasterId, signal).then((updated) => {
-          if (!signal.aborted && updated?.id === rasterId &&
-            (updated.status === "ready" || updated.status === "unsupported")) {
-            rectangle = updated.status === "ready" ? rasterRectangle(updated) : undefined;
-            updateDetails(updated);
-            notifyAvailability();
-          }
-          return updated;
+        apiClient.getRasterDetails(rasterId, refreshSignal),
+        apiClient.getRasterStyles(rasterId, refreshSignal).catch((error: unknown) => {
+          if (error instanceof ApiError && error.status === 422 && error.code === "UNSUPPORTED_RASTER") return null;
+          throw error;
         }),
-        apiClient.getRasterStyles(rasterId, signal),
       ]);
       if (signal.aborted) return;
 
-      if (updatedDetails?.status === "unsupported") {
-        reportStatus(`Слой недоступен. ${updatedDetails.error.message}`);
+      if (updatedDetails?.id === rasterId && updatedDetails.status === "unsupported") {
+        rectangle = undefined;
+        updateDetails(updatedDetails);
+        reportStatus("error", `Слой недоступен. ${updatedDetails.error.message}`);
         return;
       }
       if (
         updatedDetails?.status !== "ready" || updatedDetails.id !== rasterId ||
-        !stylesMatchDetails(updatedDetails, updatedStyles)
+        !updatedStyles || !stylesMatchDetails(updatedDetails, updatedStyles)
       ) {
-        reportStatus("Слой недоступен. Метаданные и стили растра не согласованы.");
+        reportStatus("error", "Слой недоступен. Метаданные и стили растра не согласованы.");
         return;
       }
       if (updatedDetails.revision === failedRevision) {
-        reportStatus(`Слой недоступен. Ревизия растра не изменилась. ${error.message}`);
+        reportStatus("error", `Слой недоступен. Ревизия растра не изменилась. ${error.message}`);
         return;
       }
+      rectangle = rasterRectangle(updatedDetails);
+      updateDetails(updatedDetails);
       snapshot = { details: updatedDetails, styles: updatedStyles };
-      if (!styleAvailable(style, updatedDetails, updatedStyles)) {
+      const applied = resolveAppliedStyle(style, updatedDetails, updatedStyles);
+      if (!applied) {
+        settings.style = null;
         updateSnapshot(updatedDetails, updatedStyles, null);
-        reportStatus(style.mode === "preset"
+        reportStatus("error", style.mode === "preset"
           ? "Выбранный пресет больше недоступен после обновления ревизии."
           : "Выбранная комбинация каналов больше недоступна после обновления ревизии.");
         return;
       }
 
       updateSnapshot(updatedDetails, updatedStyles, style);
-      mountLayer(updatedDetails, style);
+      mountLayer(updatedDetails, applied);
     } catch (refreshError) {
       if (signal.aborted) return;
       const reason = refreshError instanceof ApiError
         ? refreshError.message
         : "Не удалось обновить метаданные и стили растра.";
-      reportStatus(`Слой недоступен. ${reason}`);
+      reportStatus("error", `Слой недоступен. ${reason}`);
     } finally {
+      refresh?.abort();
       handlingError = false;
       notifyAvailability();
     }
@@ -311,33 +357,39 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
       const defaultStyle: RasterStyleSelection | null = details.default_style_id
         ? { mode: "preset", id: details.default_style_id }
         : null;
-      if (defaultStyle && styleAvailable(defaultStyle, details, styles)) {
-        updateSnapshot(details, styles, defaultStyle);
-        mountLayer(details, defaultStyle);
+      const remembered = settings.style ? resolveAppliedStyle(settings.style, details, styles) : undefined;
+      if (!remembered) {
+        settings.style = null;
+      }
+      const applied = remembered ?? (defaultStyle ? resolveAppliedStyle(defaultStyle, details, styles) : undefined);
+      updateSnapshot(details, styles, applied ? settings.style ?? defaultStyle : null);
+      if (applied) {
+        mountLayer(details, applied);
       } else {
-        updateSnapshot(details, styles, null);
-        if (styles.items.length) reportStatus("Выберите стиль для отображения растра.");
-        else if (customDataBands(details, styles).length) reportStatus("Выберите каналы для отображения растра.");
-        else reportStatus("Для растра нет доступных способов визуализации.");
+        if (styles.items.length) reportStatus("info", "Выберите стиль для отображения растра.");
+        else if (customDataBands(details, styles).length) reportStatus("info", "Выберите каналы для отображения растра.");
+        else reportStatus("warning", "Для растра нет доступных способов визуализации.");
       }
       notifyAvailability();
     },
     selectStyle(style) {
       if (signal.aborted || handlingError || !snapshot) return;
-      if (!styleAvailable(style, snapshot.details, snapshot.styles)) return;
-      mountLayer(snapshot.details, style);
+      const applied = resolveAppliedStyle(style, snapshot.details, snapshot.styles);
+      if (!applied) return;
+      settings.style = style;
+      mountLayer(snapshot.details, applied);
     },
     setVisible(value) {
       if (signal.aborted || !mounted) return;
-      visible = value;
-      mounted.layer.show = visible;
+      settings.visible = value;
+      mounted.layer.show = value;
       viewer.scene.requestRender();
       reportTileStatus();
     },
     setOpacity(value) {
       if (signal.aborted || !mounted) return;
-      alpha = value;
-      mounted.layer.alpha = alpha;
+      settings.opacity = value;
+      mounted.layer.alpha = value;
       viewer.scene.requestRender();
     },
     flyTo,

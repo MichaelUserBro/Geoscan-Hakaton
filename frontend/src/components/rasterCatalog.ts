@@ -1,5 +1,7 @@
 import {
   customDataBands,
+  type AppliedRasterStyle,
+  type RasterDisplaySettings,
   type RasterLayerControls,
   type RasterLayerSelection,
   type RasterStyleSelection,
@@ -21,6 +23,15 @@ const rasterStatusLabels: Record<RasterSummary["status"], string> = {
   error: "Ошибка чтения",
 };
 
+const statusLabels = {
+  info: "Информация",
+  loading: "Загрузка",
+  warning: "Предупреждение",
+  error: "Ошибка",
+};
+
+type StatusKind = keyof typeof statusLabels;
+
 const noData = "Нет данных";
 const byteCountFormat = new Intl.NumberFormat("ru-RU");
 const fileSizeFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
@@ -36,11 +47,24 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof ApiError ? error.message : fallback;
 }
 
-function createStatus(): HTMLParagraphElement {
+function createStatus(section: string) {
   const element = document.createElement("p");
   element.className = "catalog-status";
   element.setAttribute("role", "status");
-  return element;
+
+  return {
+    element,
+    set(kind: StatusKind, message: string): void {
+      const label = document.createElement("strong");
+      label.textContent = `${statusLabels[kind]} · ${section}`;
+      element.dataset.kind = kind;
+      element.replaceChildren(label, ` — ${message}`);
+    },
+    clear(): void {
+      delete element.dataset.kind;
+      element.replaceChildren();
+    },
+  };
 }
 
 function createRetryButton(label: string): HTMLButtonElement {
@@ -70,23 +94,10 @@ function formatFileSize(bytes: RasterDetails["size_bytes"]): string {
   return `${fileSizeFormat.format(size)} ${fileSizeUnits[unit]} (${exact})`;
 }
 
-function createMetadataGroup(title: string): HTMLElement {
-  const section = document.createElement("section");
-  const heading = document.createElement("h4");
-  heading.textContent = title;
-  section.append(heading);
-  return section;
-}
-
-function createBandTable(bands: RasterBand[]): HTMLElement {
-  const scroll = document.createElement("div");
-  scroll.className = "catalog-band-scroll";
-  scroll.tabIndex = 0;
-  scroll.setAttribute("role", "region");
-  scroll.setAttribute("aria-label", "Сведения по каналам");
-
+function createBandTable(bands: RasterBand[]): HTMLTableElement {
   const table = document.createElement("table");
   table.className = "catalog-band-table";
+  table.setAttribute("aria-label", "Сведения по каналам");
   const header = table.createTHead().insertRow();
   for (const label of ["№", "Тип", "Цвет", "NoData"]) {
     const cell = document.createElement("th");
@@ -102,12 +113,10 @@ function createBandTable(bands: RasterBand[]): HTMLElement {
     }
   }
 
-  scroll.append(table);
-  return scroll;
+  return table;
 }
 
 function renderRasterMetadata(container: HTMLElement, details: RasterDetails): void {
-  const main = createMetadataGroup("Метаданные");
   const fields = document.createElement("dl");
   fields.className = "catalog-metadata-fields";
 
@@ -136,15 +145,15 @@ function renderRasterMetadata(container: HTMLElement, details: RasterDetails): v
     value.textContent = text;
     fields.append(term, value);
   }
-  main.append(fields);
-
-  const channels = createMetadataGroup("Каналы");
+  const channels = document.createElement("section");
+  const channelsTitle = document.createElement("h3");
+  channelsTitle.textContent = "Каналы";
   const alphaChannels = (details.bands ?? [])
     .filter((band) => band.color_interp === "alpha")
     .map((band) => band.index == null ? noData : `№ ${band.index}`);
   const alpha = document.createElement("p");
   alpha.textContent = `Подтверждённый альфа-канал — ${alphaChannels.join(", ") || noData}`;
-  channels.append(alpha);
+  channels.append(channelsTitle, alpha);
   if (details.bands?.length) {
     channels.append(createBandTable(details.bands));
   } else {
@@ -153,27 +162,46 @@ function renderRasterMetadata(container: HTMLElement, details: RasterDetails): v
     channels.append(empty);
   }
 
-  container.replaceChildren(main, channels);
-  if (details.warnings?.length === 0) return;
-
-  const warnings = createMetadataGroup("Предупреждения");
-  if (details.warnings?.length) {
-    const list = document.createElement("ul");
-    for (const warning of details.warnings) {
-      const item = document.createElement("li");
-      item.textContent = warning;
-      list.append(item);
-    }
-    warnings.append(list);
-  } else {
-    const empty = document.createElement("p");
-    empty.textContent = noData;
-    warnings.append(empty);
-  }
-  container.append(warnings);
+  container.replaceChildren(fields, channels);
 }
 
-function createLayerControls(signal: AbortSignal, getLayer: () => RasterLayerControls | undefined) {
+function appliedStyleLabel(style: AppliedRasterStyle): string {
+  if ("id" in style) return style.label || style.id;
+  if (style.mode === "gray") return `Канал №${style.bands[0]} · серый`;
+  const [red, green, blue] = style.bands;
+  return `RGB · R №${red}, G №${green}, B №${blue}`;
+}
+
+function renderRasterLegend(container: HTMLElement, style: AppliedRasterStyle | null): void {
+  container.replaceChildren();
+  container.hidden = style === null;
+  if (!style) return;
+
+  const heading = document.createElement("h3");
+  heading.textContent = `Легенда · ${appliedStyleLabel(style)}`;
+  container.append(heading);
+
+  if (!("id" in style) || style.mode === "rgb") return;
+  const { legend, colormap } = style;
+  const details: string[] = [];
+  if (legend && Number.isFinite(legend.min) && Number.isFinite(legend.max) && legend.min <= legend.max) {
+    const unit = typeof legend.unit === "string" ? legend.unit.trim() : "";
+    details.push(`Диапазон ${legend.min} – ${legend.max}${unit ? ` ${unit}` : ""}`);
+  }
+  if (colormap) details.push(`Палитра ${colormap}`);
+  if (details.length) {
+    const description = document.createElement("p");
+    description.textContent = details.join(" · ");
+    container.append(description);
+  }
+}
+
+function createLayerControls(
+  signal: AbortSignal,
+  settings: RasterDisplaySettings,
+  getLayer: () => RasterLayerControls | undefined,
+  clearSelection: () => void,
+) {
   const element = document.createElement("div");
   element.className = "catalog-layer-controls";
 
@@ -181,7 +209,7 @@ function createLayerControls(signal: AbortSignal, getLayer: () => RasterLayerCon
   visibilityLabel.className = "catalog-visibility";
   const visibility = document.createElement("input");
   visibility.type = "checkbox";
-  visibility.checked = true;
+  visibility.checked = settings.visible;
   visibility.disabled = true;
   visibilityLabel.append(visibility, "Показывать слой");
 
@@ -192,11 +220,9 @@ function createLayerControls(signal: AbortSignal, getLayer: () => RasterLayerCon
   opacity.min = "0";
   opacity.max = "1";
   opacity.step = "0.01";
-  opacity.value = "1";
+  opacity.value = String(settings.opacity);
   opacity.disabled = true;
-  opacity.setAttribute("aria-valuetext", "100%");
   const percentage = document.createElement("span");
-  percentage.textContent = "100%";
   percentage.setAttribute("aria-hidden", "true");
   opacityLabel.append("Непрозрачность", percentage, opacity);
 
@@ -206,20 +232,31 @@ function createLayerControls(signal: AbortSignal, getLayer: () => RasterLayerCon
   flyTo.textContent = "К слою";
   flyTo.disabled = true;
 
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "catalog-remove-layer";
+  remove.textContent = "Убрать слой";
+
+  function renderOpacityLabel(value: number): void {
+    const label = `${Math.round(value * 100)}%`;
+    percentage.textContent = label;
+    opacity.setAttribute("aria-valuetext", label);
+  }
+
+  renderOpacityLabel(settings.opacity);
   visibility.addEventListener("change", () => {
     if (!visibility.disabled) getLayer()?.setVisible(visibility.checked);
   }, { signal });
   opacity.addEventListener("input", () => {
     if (opacity.disabled) return;
     const alpha = opacity.valueAsNumber;
-    const label = `${Math.round(alpha * 100)}%`;
-    percentage.textContent = label;
-    opacity.setAttribute("aria-valuetext", label);
+    renderOpacityLabel(alpha);
     getLayer()?.setOpacity(alpha);
   }, { signal });
   flyTo.addEventListener("click", () => getLayer()?.flyTo(), { signal });
+  remove.addEventListener("click", clearSelection, { signal });
 
-  element.append(visibilityLabel, opacityLabel, flyTo);
+  element.append(visibilityLabel, flyTo, opacityLabel, remove);
   return {
     element,
     updateAvailability(layerAvailable: boolean, canFlyTo: boolean) {
@@ -332,45 +369,93 @@ export function createRasterCatalog(
 ): { element: HTMLElement; dispose(): void } {
   const element = document.createElement("aside");
   element.className = "raster-catalog";
-  element.setAttribute("aria-labelledby", "raster-catalog-title");
+  element.setAttribute("aria-label", "Растры");
 
+  const catalogSection = document.createElement("section");
+  catalogSection.className = "catalog-section";
   const title = document.createElement("h2");
-  title.id = "raster-catalog-title";
   title.textContent = "Каталог растров";
-  const catalogStatus = createStatus();
+  title.tabIndex = -1;
+  const catalogStatus = createStatus("Каталог");
   const catalogRetry = createRetryButton("Повторить загрузку каталога");
   const list = document.createElement("ul");
   list.className = "catalog-list";
+  catalogSection.append(title, catalogStatus.element, catalogRetry, list);
 
   const selection = document.createElement("section");
   selection.className = "catalog-selection";
   selection.hidden = true;
-  const selectionTitle = document.createElement("h3");
-  const detailsStatus = createStatus();
+  const selectionTitle = document.createElement("h2");
+  selectionTitle.className = "catalog-selection-title";
+  selectionTitle.tabIndex = -1;
+  const selectionLabel = document.createElement("span");
+  selectionLabel.className = "catalog-selection-label";
+  selectionLabel.textContent = "Выбранный растр";
+  const selectionName = document.createElement("span");
+  selectionTitle.append(selectionLabel, " ", selectionName);
+  const detailsStatus = createStatus("Метаданные");
   const detailsRetry = createRetryButton("Повторить загрузку сведений");
-  const stylesStatus = createStatus();
-  const layerStatus = createStatus();
+  const stylesStatus = createStatus("Стили");
+  const layerStatus = createStatus("Слой");
   const layerControls = document.createElement("div");
+  const styleLegend = document.createElement("section");
+  styleLegend.className = "catalog-legend";
+  styleLegend.hidden = true;
+
+  const warnings = document.createElement("section");
+  warnings.className = "catalog-warnings";
+  warnings.hidden = true;
+  const warningsTitle = document.createElement("h3");
+  warningsTitle.textContent = "Предупреждения";
+  const warningList = document.createElement("ul");
+  warnings.append(warningsTitle, warningList);
+
+  const metadataDetails = document.createElement("details");
+  metadataDetails.className = "catalog-disclosure";
+  metadataDetails.hidden = true;
+  const metadataTitle = document.createElement("summary");
+  metadataTitle.textContent = "Метаданные";
   const metadata = document.createElement("div");
   metadata.className = "catalog-metadata";
-  selection.append(selectionTitle, detailsStatus, detailsRetry, stylesStatus, layerStatus, layerControls, metadata);
-  element.append(title, catalogStatus, catalogRetry, list, selection);
+  metadataDetails.append(metadataTitle, metadata);
 
+  selection.append(selectionTitle, layerControls, warnings, detailsStatus.element, detailsRetry, metadataDetails);
+  element.append(selection, catalogSection);
+
+  const rasterSettings = new Map<string, RasterDisplaySettings>();
+  const lifetime = new AbortController();
   let catalogRequest: AbortController | null = null;
   let active: ActiveRaster | null = null;
 
+  function clearSelection(): void {
+    if (!active) return;
+    const previous = active;
+    active = null;
+    previous.request.abort();
+    previous.button.setAttribute("aria-pressed", "false");
+    selection.hidden = true;
+    selectionName.textContent = "";
+    detailsStatus.clear();
+    stylesStatus.clear();
+    layerStatus.clear();
+    detailsRetry.hidden = true;
+    layerControls.replaceChildren();
+    renderRasterLegend(styleLegend, null);
+    warnings.hidden = true;
+    warningList.replaceChildren();
+    metadataDetails.open = false;
+    metadataDetails.hidden = true;
+    metadata.replaceChildren();
+  }
+
   async function loadCatalog(): Promise<void> {
     catalogRequest?.abort();
-    active?.request.abort();
-    active = null;
-    selection.hidden = true;
-    layerControls.replaceChildren();
-    metadata.replaceChildren();
+    clearSelection();
     list.replaceChildren();
 
     const request = new AbortController();
     catalogRequest = request;
-    catalogStatus.textContent = "Загрузка каталога…";
+    catalogStatus.set("loading", "Запрашиваем список растров…");
     catalogRetry.hidden = true;
 
     try {
@@ -391,8 +476,10 @@ export function createRasterCatalog(
         const name = document.createElement("span");
         name.className = "catalog-raster-name";
         name.textContent = raster.name;
+        name.title = raster.name;
         const status = document.createElement("span");
         status.className = "catalog-raster-status";
+        status.dataset.status = raster.status;
         status.textContent = rasterStatusLabels[raster.status];
         button.append(name, status);
         row.append(button);
@@ -400,17 +487,17 @@ export function createRasterCatalog(
       }
 
       list.replaceChildren(rows);
-      catalogStatus.textContent = items.length === 0 ? "В каталоге нет растров." : "";
+      if (items.length) catalogStatus.clear();
+      else catalogStatus.set("info", "В каталоге нет растров.");
     } catch (error) {
       if (request.signal.aborted) return;
-      catalogStatus.textContent = errorMessage(error, "Не удалось загрузить каталог растров.");
+      catalogStatus.set("error", errorMessage(error, "Не удалось загрузить каталог растров."));
       catalogRetry.hidden = false;
     }
   }
 
   async function selectRaster(summary: RasterSummary, button: HTMLButtonElement): Promise<void> {
-    active?.request.abort();
-    active?.button.setAttribute("aria-pressed", "false");
+    clearSelection();
 
     const current: ActiveRaster = {
       summary,
@@ -419,25 +506,37 @@ export function createRasterCatalog(
     };
     active = current;
     const { signal } = current.request;
+    const settings = rasterSettings.get(summary.id) ?? { style: null, visible: true, opacity: 1 };
+    rasterSettings.set(summary.id, settings);
     let layer: RasterLayerControls | undefined;
-    const controls = createLayerControls(signal, () => layer);
+    const controls = createLayerControls(signal, settings, () => layer, () => {
+      clearSelection();
+      button.focus();
+    });
     const styleControls = createStyleControls(signal, (style) => layer?.selectStyle(style));
-    layerControls.replaceChildren(controls.element, styleControls.element);
-    metadata.replaceChildren();
+    layerControls.replaceChildren(layerStatus.element, controls.element, stylesStatus.element, styleControls.element, styleLegend);
     button.setAttribute("aria-pressed", "true");
-    selectionTitle.textContent = summary.name;
-    detailsStatus.textContent = "Загрузка сведений…";
-    detailsRetry.hidden = true;
-    stylesStatus.textContent = "";
-    layerStatus.textContent = "";
+    selectionName.textContent = summary.name;
+    detailsStatus.set("loading", "Запрашиваем сведения о растре…");
     selection.hidden = false;
+    selectionTitle.focus();
 
     function renderDetails(details: RasterDetails): void {
       if (signal.aborted) return;
       renderRasterMetadata(metadata, details);
-      detailsStatus.textContent = details.status === "unsupported"
-        ? details.error?.message || "Растр не поддерживается."
-        : "";
+      metadataDetails.hidden = false;
+      const items = (details.warnings ?? []).map((warning) => {
+        const item = document.createElement("li");
+        item.textContent = warning;
+        return item;
+      });
+      warningList.replaceChildren(...items);
+      warnings.hidden = items.length === 0;
+      if (details.status === "unsupported") {
+        detailsStatus.set("warning", details.error?.message || "Растр не поддерживается.");
+      } else {
+        detailsStatus.clear();
+      }
     }
 
     let details: RasterDetails;
@@ -449,7 +548,7 @@ export function createRasterCatalog(
       }
     } catch (error) {
       if (signal.aborted) return;
-      detailsStatus.textContent = errorMessage(error, "Не удалось загрузить сведения о растре.");
+      detailsStatus.set("error", errorMessage(error, "Не удалось загрузить сведения о растре."));
       detailsRetry.hidden = false;
       return;
     }
@@ -459,15 +558,19 @@ export function createRasterCatalog(
 
     layer = showLayer({
       details,
+      settings,
       signal,
-      reportStatus(message) {
-        if (!signal.aborted) layerStatus.textContent = message;
+      reportStatus(kind, message) {
+        if (!signal.aborted) layerStatus.set(kind, message);
       },
       updateAvailability(layerAvailable, canFlyTo, stylesAvailable) {
         controls.updateAvailability(layerAvailable, canFlyTo);
         styleControls.setEnabled(stylesAvailable);
       },
       updateDetails: renderDetails,
+      updateAppliedStyle(style) {
+        if (!signal.aborted) renderRasterLegend(styleLegend, style);
+      },
       updateSnapshot(updatedDetails, updatedStyles, style) {
         if (signal.aborted) return;
         summary.kind = updatedDetails.kind;
@@ -475,25 +578,25 @@ export function createRasterCatalog(
         summary.bounds_wgs84 = updatedDetails.bounds_wgs84;
         summary.revision = updatedDetails.revision;
         summary.default_style_id = updatedDetails.default_style_id;
-        stylesStatus.textContent = "";
+        stylesStatus.clear();
         styleControls.render(updatedDetails, updatedStyles, style);
       },
     });
-    stylesStatus.textContent = "Загрузка стилей…";
+    stylesStatus.set("loading", "Запрашиваем стили растра…");
     let styles: RasterStylesResponse;
     try {
       styles = await apiClient.getRasterStyles(summary.id, signal);
       if (signal.aborted) return;
     } catch (error) {
       if (signal.aborted) return;
-      stylesStatus.textContent = error instanceof ApiError && error.status === 404
-        ? "Слой недоступен. API не вернул стили для этого растра."
-        : `Слой недоступен. ${errorMessage(error, "Не удалось загрузить стили.")}`;
+      stylesStatus.set("error", error instanceof ApiError && error.status === 404
+        ? "API не вернул стили для этого растра."
+        : errorMessage(error, "Не удалось загрузить стили."));
       return;
     }
 
     if (!stylesMatchDetails(details, styles)) {
-      stylesStatus.textContent = "Слой недоступен. Метаданные и стили растра не согласованы.";
+      stylesStatus.set("error", "Метаданные и стили растра не согласованы.");
       return;
     }
 
@@ -501,8 +604,8 @@ export function createRasterCatalog(
       summary.status !== "ready" || summary.revision !== details.revision ||
       summary.default_style_id !== details.default_style_id
     ) {
-      stylesStatus.textContent = "";
-      layerStatus.textContent = "Каталог растров изменился. Обновите его для подключения слоя.";
+      stylesStatus.clear();
+      catalogStatus.set("warning", "Каталог растров изменился. Обновите его для подключения слоя.");
       catalogRetry.hidden = false;
       return;
     }
@@ -510,18 +613,22 @@ export function createRasterCatalog(
     layer.connect(styles);
   }
 
-  catalogRetry.addEventListener("click", () => void loadCatalog());
+  catalogRetry.addEventListener("click", () => {
+    void loadCatalog();
+    title.focus();
+  }, { signal: lifetime.signal });
   detailsRetry.addEventListener("click", () => {
     if (active) void selectRaster(active.summary, active.button);
-  });
+  }, { signal: lifetime.signal });
   void loadCatalog();
 
   return {
     element,
     dispose() {
+      lifetime.abort();
       catalogRequest?.abort();
-      active?.request.abort();
-      active = null;
+      clearSelection();
+      rasterSettings.clear();
     },
   };
 }

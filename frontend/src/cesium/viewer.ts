@@ -8,5 +8,6 @@ export function createViewer(container: HTMLElement): Viewer {
     terrainProvider: new EllipsoidTerrainProvider(),
     animation: false,
     timeline: false,
+    requestRenderMode: true,
   });
 }

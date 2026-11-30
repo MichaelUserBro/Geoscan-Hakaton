@@ -3,13 +3,15 @@ import "./styles/viewer.css";
 import { showRasterLayer } from "./cesium/layers";
 import { createViewer } from "./cesium/viewer";
 import { createRasterCatalog } from "./components/rasterCatalog";
+import { apiClient, IncompatibleApiVersionError } from "./services/api";
 
 const app = document.getElementById("app");
-if (!app) {
-  throw new Error("Контейнер GeoRaster не найден.");
+const backendStatus = document.getElementById("backend-status");
+if (!app || !backendStatus) {
+  throw new Error("Контейнер GeoRaster или область статуса backend не найдены.");
 }
 
-const workspace = document.createElement("div");
+const workspace = document.createElement("main");
 workspace.className = "map-workspace";
 
 const container = document.createElement("div");
@@ -23,8 +25,53 @@ const viewer = createViewer(container);
 const catalog = createRasterCatalog((selection) => showRasterLayer(viewer, selection));
 workspace.prepend(catalog.element);
 
+const healthLifetime = new AbortController();
+const healthMessage = document.createElement("span");
+healthMessage.className = "backend-status-message";
+healthMessage.setAttribute("role", "status");
+const healthRetry = document.createElement("button");
+healthRetry.type = "button";
+healthRetry.textContent = "Проверить";
+healthRetry.setAttribute("aria-label", "Проверить подключение к backend");
+backendStatus.replaceChildren(healthMessage, healthRetry);
+
+function setBackendStatus(state: "checking" | "available" | "unavailable" | "incompatible", message: string): void {
+  healthMessage.dataset.state = state;
+  healthMessage.textContent = message;
+}
+
+async function checkBackend(): Promise<void> {
+  const { signal } = healthLifetime;
+  if (signal.aborted || healthMessage.dataset.state === "checking") return;
+  setBackendStatus("checking", "Проверка подключения…");
+  healthRetry.setAttribute("aria-disabled", "true");
+  const timeout = AbortSignal.timeout(5_000);
+
+  try {
+    const health = await apiClient.getHealth(AbortSignal.any([signal, timeout]));
+    if (!signal.aborted) setBackendStatus("available", `Backend доступен (API v${health.api_version})`);
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error instanceof IncompatibleApiVersionError) {
+      setBackendStatus("incompatible", error.message);
+    } else {
+      setBackendStatus("unavailable", timeout.aborted
+        ? "Backend недоступен. Время ожидания истекло."
+        : "Backend недоступен.");
+    }
+  } finally {
+    if (!signal.aborted) healthRetry.removeAttribute("aria-disabled");
+  }
+}
+
+healthRetry.addEventListener("click", () => void checkBackend(), { signal: healthLifetime.signal });
+void checkBackend();
+
 function disposeApp(): void {
   window.removeEventListener("pagehide", handlePageHide);
+  healthLifetime.abort();
+  healthMessage.remove();
+  healthRetry.remove();
   catalog.dispose();
   if (!viewer.isDestroyed()) {
     viewer.destroy();
