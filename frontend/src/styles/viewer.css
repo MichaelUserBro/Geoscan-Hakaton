@@ -1,0 +1,23 @@
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+#app > h1 {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  font-size: 1.25rem;
+}
+
+#globe {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
