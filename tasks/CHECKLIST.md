@@ -5,7 +5,7 @@
 - [x] INIT Mikle: main, docs, .gitignore, роли и общая база `c88036d`. Передача примеров API Федосу отдельно не подтверждена.
 - [x] INIT-01 — каркас `70c0b60`. Подтверждены `npm ci`, `typecheck`, `build`, запуск backend и ответ `/api/health` напрямую и через Vite dev и preview.
 - [x] INIT-02 — согласованный API v1 и ADR-17–26 в `c88036d`.
-- [ ] F-01 — критерии проверены на `5b371ed`, ожидает слияния в `main`.
+- [x] F-01 — критерии проверены на `5b371ed`. PR #1 слит в `main` коммитом `4aa53f2`.
   - F-01.4 — в production preview подтверждены автономный запуск Cesium, отрисовка WebGL 2.0, управление камерой, resize и локальная загрузка ресурсов. [Метрики и методика](../benchmarks/summary.md)
   - F-01.4 — реальный backend вернул HTTP 200 с `{"status":"ok","api_version":1}` напрямую на порту `8000` и через `/api/health` на порту `5173` в dev и preview. Схема `/openapi.json` подтвердила GeoRaster v1. `/docs` и `/redoc` вернули HTTP 404.
   - F-01.5 — стандартный `npm ci`, typecheck и production build прошли на Node.js `22.23.5` и npm `10.9.9`. Манифесты зависимостей совпали до и после установки.
