@@ -107,9 +107,16 @@ class RasterImageryProvider extends UrlTemplateImageryProvider {
 
 export function customDataBands(details: ReadyRasterDetails, styles: RasterStylesResponse): RasterBand[] {
   if (!styles.allow_custom_bands || !Array.isArray(details.bands)) return [];
-  return details.bands.filter((band) =>
-    band && Number.isInteger(band.index) && band.index >= 1 && band.color_interp !== "alpha"
-  );
+  return details.bands.filter((band) => {
+    if (!band || !Number.isInteger(band.index) || band.index < 1) return false;
+    if (band.color_interp !== "alpha") return true;
+
+    // B-05 can report a header alpha label for a regular data band.
+    const { stretch } = band;
+    if (!Array.isArray(stretch) || stretch.length !== 2) return false;
+    const [min, max] = stretch;
+    return Number.isFinite(min) && Number.isFinite(max) && min < max;
+  });
 }
 
 function resolveAppliedStyle(
