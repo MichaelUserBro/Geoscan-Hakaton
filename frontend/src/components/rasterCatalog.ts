@@ -1,6 +1,5 @@
 import {
   customDataBands,
-  type AppliedRasterStyle,
   type RasterDisplaySettings,
   type RasterLayerControls,
   type RasterLayerSelection,
@@ -16,6 +15,7 @@ import {
   type RasterSummary,
   type ReadyRasterDetails,
 } from "../services/api";
+import { renderRasterLegend } from "./rasterLegend";
 
 const rasterStatusLabels: Record<RasterSummary["status"], string> = {
   ready: "Готов",
@@ -163,37 +163,6 @@ function renderRasterMetadata(container: HTMLElement, details: RasterDetails): v
   }
 
   container.replaceChildren(fields, channels);
-}
-
-function appliedStyleLabel(style: AppliedRasterStyle): string {
-  if ("id" in style) return style.label || style.id;
-  if (style.mode === "gray") return `Канал №${style.bands[0]} · серый`;
-  const [red, green, blue] = style.bands;
-  return `RGB · R №${red}, G №${green}, B №${blue}`;
-}
-
-function renderRasterLegend(container: HTMLElement, style: AppliedRasterStyle | null): void {
-  container.replaceChildren();
-  container.hidden = style === null;
-  if (!style) return;
-
-  const heading = document.createElement("h3");
-  heading.textContent = `Легенда · ${appliedStyleLabel(style)}`;
-  container.append(heading);
-
-  if (!("id" in style) || style.mode === "rgb") return;
-  const { legend, colormap } = style;
-  const details: string[] = [];
-  if (legend && Number.isFinite(legend.min) && Number.isFinite(legend.max) && legend.min <= legend.max) {
-    const unit = typeof legend.unit === "string" ? legend.unit.trim() : "";
-    details.push(`Диапазон ${legend.min} – ${legend.max}${unit ? ` ${unit}` : ""}`);
-  }
-  if (colormap) details.push(`Палитра ${colormap}`);
-  if (details.length) {
-    const description = document.createElement("p");
-    description.textContent = details.join(" · ");
-    container.append(description);
-  }
 }
 
 function createLayerControls(
@@ -568,8 +537,8 @@ export function createRasterCatalog(
         styleControls.setEnabled(stylesAvailable);
       },
       updateDetails: renderDetails,
-      updateAppliedStyle(style) {
-        if (!signal.aborted) renderRasterLegend(styleLegend, style);
+      updateAppliedStyle(applied) {
+        if (!signal.aborted) renderRasterLegend(styleLegend, applied);
       },
       updateSnapshot(updatedDetails, updatedStyles, style) {
         if (signal.aborted) return;

@@ -25,6 +25,20 @@ export interface HealthResponse {
   api_version: typeof API_VERSION;
 }
 
+export interface BackendMetricsResponse {
+  uptime_s: number;
+  tile_requests: number;
+  tile_success: number;
+  tile_errors: number;
+  cache_hits: number;
+  cache_misses: number;
+  cache_bypass: number;
+  cache_bytes: number;
+  latency_p50_ms: number | null;
+  latency_p95_ms: number | null;
+  sample_count: number;
+}
+
 export type RasterKind =
   | "rgb"
   | "rgba"
@@ -141,18 +155,16 @@ interface RasterStyleBase {
   legend: RasterStyleLegend | null;
 }
 
-type BandStretch = Stretch | null;
-
 export type RasterStyle = RasterStyleBase & (
   | {
       mode: "rgb";
       bands: [number, number, number];
-      stretch: [BandStretch, BandStretch, BandStretch];
+      stretch: [Stretch, Stretch, Stretch] | null;
     }
   | {
       mode: "gray" | "color" | "palette";
       bands: [number];
-      stretch: [BandStretch];
+      stretch: [Stretch] | null;
     }
 );
 
@@ -250,6 +262,28 @@ async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   return body as T;
 }
 
+const metricCounters = [
+  "tile_requests", "tile_success", "tile_errors", "cache_hits",
+  "cache_misses", "cache_bypass", "cache_bytes", "sample_count",
+] as const satisfies readonly (keyof BackendMetricsResponse)[];
+
+function isNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isBackendMetricsResponse(body: unknown): body is BackendMetricsResponse {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
+  const metrics = body as Record<string, unknown>;
+  return isNonNegativeNumber(metrics.uptime_s) &&
+    metricCounters.every((key) => {
+      const value = metrics[key];
+      return isNonNegativeNumber(value) && Number.isSafeInteger(value);
+    }) &&
+    isNonNegativeNumber(metrics.sample_count) && metrics.sample_count <= 1_000 &&
+    (metrics.latency_p50_ms === null || isNonNegativeNumber(metrics.latency_p50_ms)) &&
+    (metrics.latency_p95_ms === null || isNonNegativeNumber(metrics.latency_p95_ms));
+}
+
 export const apiClient = {
   async getHealth(signal?: AbortSignal): Promise<HealthResponse> {
     const body = await requestJson<unknown>("/health", signal);
@@ -264,6 +298,14 @@ export const apiClient = {
       throw new IncompatibleApiVersionError(body.api_version);
     }
     return { status: body.status, api_version: body.api_version };
+  },
+
+  async getMetrics(signal?: AbortSignal): Promise<BackendMetricsResponse> {
+    const body = await requestJson<unknown>("/metrics", signal);
+    if (!isBackendMetricsResponse(body)) {
+      throw new ApiError("API GeoRaster вернул некорректный ответ /metrics.", null);
+    }
+    return body;
   },
 
   listRasters(signal?: AbortSignal): Promise<RasterListResponse> {

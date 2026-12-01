@@ -29,6 +29,12 @@ export type RasterStyleSelection =
   | { mode: "rgb"; bands: [number, number, number] };
 
 export type AppliedRasterStyle = RasterStyle | Exclude<RasterStyleSelection, { mode: "preset" }>;
+
+export interface AppliedRasterSnapshot {
+  style: AppliedRasterStyle;
+  details: ReadyRasterDetails;
+}
+
 export type RasterLayerStatusKind = "info" | "loading" | "warning" | "error";
 
 export interface RasterDisplaySettings {
@@ -45,7 +51,7 @@ export interface RasterLayerSelection {
   updateAvailability(layerAvailable: boolean, canFlyTo: boolean, stylesAvailable: boolean): void;
   updateDetails(details: RasterDetails): void;
   updateSnapshot(details: ReadyRasterDetails, styles: RasterStylesResponse, style: RasterStyleSelection | null): void;
-  updateAppliedStyle(style: AppliedRasterStyle | null): void;
+  updateAppliedStyle(applied: AppliedRasterSnapshot | null): void;
 }
 
 export interface RasterLayerControls {
@@ -168,7 +174,7 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
   let rectangle = rasterRectangle(details);
   let recoveryUsed = false;
   let handlingError = false;
-  let hasMounted = false;
+  let hasPositionedCamera = false;
   let flightStarted = false;
 
   function notifyAvailability(): void {
@@ -185,6 +191,7 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
   function flyTo(): void {
     if (signal.aborted || !rectangle) return;
     if (flightStarted) viewer.camera.cancelFlight();
+    hasPositionedCamera = true;
     flightStarted = true;
     const finishFlight = () => { flightStarted = false; };
     viewer.camera.flyTo({ destination: rectangle, complete: finishFlight, cancel: finishFlight });
@@ -256,11 +263,14 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
         void handleTileError(event.error, currentDetails.revision, style);
       });
       mounted = { layer, provider, tileLoaded: false, unsubscribe };
+      // Start requesting tiles at the raster extent on the first mount.
+      if (!hasPositionedCamera) {
+        viewer.camera.setView({ destination: rectangle });
+        hasPositionedCamera = true;
+      }
       viewer.imageryLayers.add(layer);
 
-      if (!hasMounted) flyTo();
-      hasMounted = true;
-      updateAppliedStyle(applied);
+      updateAppliedStyle({ style: applied, details: currentDetails });
       notifyAvailability();
       reportTileStatus();
     } catch {
