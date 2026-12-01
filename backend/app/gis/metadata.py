@@ -4,7 +4,7 @@ from typing import Optional
 
 import numpy as np
 import rasterio
-from rasterio.enums import Resampling
+from rasterio.enums import MaskFlags, Resampling
 from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 
@@ -23,6 +23,7 @@ WEB_MERCATOR_ZOOM0_RES = 156543.03392804097  # м/пиксель для 256px н
 CONSERVATIVE_MAX_ZOOM = 18
 SAMPLE_MAX_DIM = 512
 DIRECT_SAMPLE_PIXEL_LIMIT = 2048 * 2048
+FULL_FALLBACK_PIXEL_LIMIT = 2_000_000
 
 
 class RasterReadError(Exception):
@@ -40,6 +41,30 @@ def _detect_is_cog(src: rasterio.DatasetReader, tiled: bool) -> Optional[bool]:
         return True
     if not tiled:
         return False
+    return None
+
+
+def _find_confirmed_alpha_band(
+    src: rasterio.DatasetReader,
+    color_interps: list[Optional[str]],
+    warnings: list[str],
+) -> Optional[int]:
+    alpha_candidates = [
+        idx for idx, ci in enumerate(color_interps, start=1) if ci == "alpha"
+    ]
+    if not alpha_candidates:
+        return None
+
+    has_alpha_mask_flag = any(
+        MaskFlags.alpha in flags for flags in src.mask_flag_enums
+    )
+    if has_alpha_mask_flag:
+        return alpha_candidates[0]
+
+    warnings.append(
+        f"Канал {alpha_candidates[0]} помечен как alpha в заголовке, но не подтверждён маской GDAL; "
+        "используется как обычный канал данных."
+    )
     return None
 
 
@@ -113,70 +138,63 @@ def _check_georef_and_bounds(
     return [clamped_west, clamped_south, clamped_east, clamped_north], None
 
 
-def _extract_valid_values(masked_arr: np.ma.MaskedArray) -> np.ndarray:
-    compressed = np.asarray(masked_arr.compressed(), dtype=np.float64)
-    if compressed.size == 0:
-        return compressed
-    return compressed[np.isfinite(compressed)]
-
-
-def _read_bounded_sample(src: rasterio.DatasetReader, band_idx: int) -> np.ndarray:
-    width, height = src.width, src.height
-    has_overviews = bool(src.overviews(band_idx))
-
-    if has_overviews or (width * height) <= DIRECT_SAMPLE_PIXEL_LIMIT:
-        scale = min(1.0, SAMPLE_MAX_DIM / float(max(width, height)))
-        out_h = max(1, int(round(height * scale)))
-        out_w = max(1, int(round(width * scale)))
-        arr = src.read(
-            band_idx,
-            out_shape=(out_h, out_w),
-            masked=True,
-            resampling=Resampling.nearest,
-        )
-        return _extract_valid_values(arr)
-
-    # Для больших файлов без overviews читаем сетку 8x8 малых окон (до 512x512 px суммарно)
-    win_size = 64
-    row_starts = np.linspace(0, max(0, height - win_size), 8, dtype=int)
-    col_starts = np.linspace(0, max(0, width - win_size), 8, dtype=int)
-    chunks: list[np.ndarray] = []
-
-    for r in np.unique(row_starts):
-        h = min(win_size, height - int(r))
-        for c in np.unique(col_starts):
-            w = min(win_size, width - int(c))
-            arr = src.read(
-                band_idx,
-                window=Window(int(c), int(r), w, h),
-                masked=True,
-            )
-            vals = _extract_valid_values(arr)
-            if vals.size > 0:
-                chunks.append(vals)
-
-    if chunks:
-        return np.concatenate(chunks)
-
-    # Fallback при узкой валидной области, не попавшей в окна
-    scale = min(1.0, 256.0 / float(max(width, height)))
-    out_h = max(1, int(round(height * scale)))
-    out_w = max(1, int(round(width * scale)))
-    arr = src.read(
-        band_idx,
-        out_shape=(out_h, out_w),
-        masked=True,
-        resampling=Resampling.nearest,
-    )
-    return _extract_valid_values(arr)
-
-
-def _compute_band_stretch(
+def _select_sample_shape(
     src: rasterio.DatasetReader,
+    read_indexes: list[int],
+) -> Optional[tuple[int, int]]:
+    """Возвращает (out_h, out_w) для прямого bounded-чтения, либо None для оконного режима."""
+    width, height = src.width, src.height
+    ovr_lists = [src.overviews(idx) for idx in read_indexes]
+
+    if all(ovr_lists):
+        common = set(ovr_lists[0])
+        for ovr in ovr_lists[1:]:
+            common &= set(ovr)
+        candidates = sorted(common) if common else sorted(ovr_lists[0])
+        chosen = candidates[-1]
+        for factor in candidates:
+            if max(width // factor, height // factor) <= SAMPLE_MAX_DIM:
+                chosen = factor
+                break
+        return max(1, height // chosen), max(1, width // chosen)
+
+    if (width * height) <= DIRECT_SAMPLE_PIXEL_LIMIT:
+        scale = min(1.0, SAMPLE_MAX_DIM / float(max(width, height)))
+        return (
+            max(1, int(round(height * scale))),
+            max(1, int(round(width * scale))),
+        )
+
+    return None
+
+
+def _build_valid_mask_for_band(
+    band_arr: np.ndarray,
+    base_valid: np.ndarray,
+    nodata: Optional[float],
+) -> np.ndarray:
+    valid = base_valid.copy()
+    if np.issubdtype(band_arr.dtype, np.floating):
+        valid &= np.isfinite(band_arr)
+    if nodata is not None and math.isfinite(nodata):
+        valid &= band_arr != nodata
+    return valid
+
+
+def _alpha_valid_mask(alpha_arr: np.ndarray, alpha_nodata: Optional[float]) -> np.ndarray:
+    valid = alpha_arr > 0
+    if np.issubdtype(alpha_arr.dtype, np.floating):
+        valid &= np.isfinite(alpha_arr)
+    if alpha_nodata is not None and math.isfinite(alpha_nodata):
+        valid &= alpha_arr != alpha_nodata
+    return valid
+
+
+def _stretch_from_values(
+    valid: np.ndarray,
     band_idx: int,
     warnings: list[str],
 ) -> Optional[list[float]]:
-    valid = _read_bounded_sample(src, band_idx)
     if valid.size == 0:
         warnings.append(f"Канал {band_idx}: в выборке отсутствуют валидные пиксели.")
         return None
@@ -200,12 +218,132 @@ def _compute_band_stretch(
     return [const_val - 1.0, const_val + 1.0]
 
 
+def _extract_gdal_tag_fallback(src: rasterio.DatasetReader, band_idx: int) -> np.ndarray:
+    tags = src.tags(band_idx)
+    raw_min = tags.get("STATISTICS_MINIMUM")
+    raw_max = tags.get("STATISTICS_MAXIMUM")
+    if raw_min is not None and raw_max is not None:
+        try:
+            vmin, vmax = float(raw_min), float(raw_max)
+            if math.isfinite(vmin) and math.isfinite(vmax):
+                return np.array([vmin, vmax], dtype=np.float64)
+        except ValueError:
+            pass
+    return np.empty(0, dtype=np.float64)
+
+
+def _compute_stretches_batch(
+    src: rasterio.DatasetReader,
+    target_bands: list[int],
+    nodata_map: dict[int, Optional[float]],
+    alpha_band_index: Optional[int],
+    warnings: list[str],
+) -> dict[int, Optional[list[float]]]:
+    if not target_bands:
+        return {}
+
+    read_indexes = list(target_bands)
+    if alpha_band_index is not None:
+        read_indexes.append(alpha_band_index)
+
+    alpha_nodata = nodata_map.get(alpha_band_index) if alpha_band_index is not None else None
+    has_external_mask = alpha_band_index is None and any(
+        MaskFlags.per_dataset in flags and MaskFlags.alpha not in flags
+        for flags in src.mask_flag_enums
+    )
+
+    sample_shape = _select_sample_shape(src, read_indexes)
+    samples: dict[int, np.ndarray] = {}
+
+    if sample_shape is not None:
+        out_h, out_w = sample_shape
+        arr = src.read(
+            read_indexes,
+            out_shape=(len(read_indexes), out_h, out_w),
+            resampling=Resampling.nearest,
+        )
+        if alpha_band_index is not None:
+            base_valid = _alpha_valid_mask(arr[-1], alpha_nodata)
+        elif has_external_mask:
+            ds_mask = src.dataset_mask(
+                out_shape=(out_h, out_w),
+                resampling=Resampling.nearest,
+            )
+            base_valid = ds_mask > 0
+        else:
+            base_valid = np.ones((out_h, out_w), dtype=bool)
+
+        for pos, band_idx in enumerate(target_bands):
+            band_arr = arr[pos]
+            valid_mask = _build_valid_mask_for_band(
+                band_arr, base_valid, nodata_map.get(band_idx)
+            )
+            vals = band_arr[valid_mask].astype(np.float64, copy=False)
+
+            # Для небольших узких файлов (например 16547x82) проверяем целиком, чтобы не потерять тонкую полосу данных
+            if (
+                vals.size == 0
+                and (src.width * src.height) <= FULL_FALLBACK_PIXEL_LIMIT
+                and not src.overviews(band_idx)
+            ):
+                full_arr = src.read(band_idx, masked=True)
+                comp = np.asarray(full_arr.compressed(), dtype=np.float64)
+                vals = comp[np.isfinite(comp)]
+
+            samples[band_idx] = vals
+    else:
+        # Крупный файл без overviews: читаем сетку малых окон без полной распаковки
+        chunks: dict[int, list[np.ndarray]] = {idx: [] for idx in target_bands}
+        for grid_n, win_size in ((6, 32), (12, 16)):
+            row_starts = np.unique(
+                np.linspace(0, max(0, src.height - win_size), grid_n, dtype=int)
+            )
+            col_starts = np.unique(
+                np.linspace(0, max(0, src.width - win_size), grid_n, dtype=int)
+            )
+            for r in row_starts:
+                h = min(win_size, src.height - int(r))
+                for c in col_starts:
+                    w = min(win_size, src.width - int(c))
+                    win = Window(int(c), int(r), w, h)
+                    arr = src.read(read_indexes, window=win)
+                    if alpha_band_index is not None:
+                        base_valid = _alpha_valid_mask(arr[-1], alpha_nodata)
+                    elif has_external_mask:
+                        base_valid = src.dataset_mask(window=win) > 0
+                    else:
+                        base_valid = np.ones((h, w), dtype=bool)
+
+                    for pos, band_idx in enumerate(target_bands):
+                        band_arr = arr[pos]
+                        valid_mask = _build_valid_mask_for_band(
+                            band_arr, base_valid, nodata_map.get(band_idx)
+                        )
+                        vals = band_arr[valid_mask].astype(np.float64, copy=False)
+                        if vals.size > 0:
+                            chunks[band_idx].append(vals)
+
+            if all(chunks[idx] for idx in target_bands):
+                break
+
+        for band_idx in target_bands:
+            if chunks[band_idx]:
+                samples[band_idx] = np.concatenate(chunks[band_idx])
+            else:
+                samples[band_idx] = _extract_gdal_tag_fallback(src, band_idx)
+
+    return {
+        band_idx: _stretch_from_values(samples[band_idx], band_idx, warnings)
+        for band_idx in target_bands
+    }
+
+
 def read_raster_bundle(
     path: Path,
     raster_id: str,
     revision: str,
     source: RasterSource = "original",
-) -> tuple[RasterDetails, Optional[RasterStylesResponse]]:
+) -> tuple[RasterDetails, Optional[RasterStylesResponse], Optional[int]]:
     try:
         size_bytes = path.stat().st_size
     except OSError as exc:
@@ -220,6 +358,8 @@ def read_raster_bundle(
                 band_count = src.count
 
                 color_interps = [ci.name if ci else None for ci in src.colorinterp]
+                alpha_band_index = _find_confirmed_alpha_band(src, color_interps, warnings)
+
                 has_colormap = False
                 if band_count >= 1 and color_interps[0] == "palette":
                     try:
@@ -227,7 +367,12 @@ def read_raster_bundle(
                     except ValueError:
                         has_colormap = False
 
-                kind = classify_raster(band_count, color_interps, has_colormap)
+                kind = classify_raster(
+                    band_count,
+                    color_interps,
+                    has_colormap,
+                    alpha_band_index=alpha_band_index,
+                )
                 overviews = list(src.overviews(1)) if band_count >= 1 else []
                 if band_count > 1:
                     for idx in range(2, band_count + 1):
@@ -253,7 +398,7 @@ def read_raster_bundle(
                     )
 
                 is_ready = unsupported_reason is None
-                bands: list[BandInfo] = []
+                nodata_map: dict[int, Optional[float]] = {}
                 for idx in range(1, band_count + 1):
                     raw_nodata = src.nodatavals[idx - 1]
                     nodata_val: Optional[float] = None
@@ -270,28 +415,50 @@ def read_raster_bundle(
                             warnings.append(
                                 f"Канал {idx}: не удалось интерпретировать nodata."
                             )
+                    nodata_map[idx] = nodata_val
 
-                    dtype = src.dtypes[idx - 1]
-                    ci = color_interps[idx - 1]
-                    stretch: Optional[list[float]] = None
-
-                    if is_ready and ci != "alpha" and not (kind == "palette" and has_colormap):
-                        if kind in ("rgb", "rgba") and ci in ("red", "green", "blue") and dtype == "uint8":
-                            stretch = [0.0, 255.0]
+                stretch_map: dict[int, Optional[list[float]]] = {}
+                if is_ready and not (kind == "palette" and has_colormap):
+                    need_stats: list[int] = []
+                    for idx in range(1, band_count + 1):
+                        if idx == alpha_band_index:
+                            stretch_map[idx] = None
+                            continue
+                        dtype = src.dtypes[idx - 1]
+                        ci = color_interps[idx - 1]
+                        if (
+                            kind in ("rgb", "rgba")
+                            and ci in ("red", "green", "blue")
+                            and dtype == "uint8"
+                        ):
+                            stretch_map[idx] = [0.0, 255.0]
                         else:
-                            stretch = _compute_band_stretch(src, idx, warnings)
+                            need_stats.append(idx)
 
+                    if need_stats:
+                        stretch_map.update(
+                            _compute_stretches_batch(
+                                src=src,
+                                target_bands=need_stats,
+                                nodata_map=nodata_map,
+                                alpha_band_index=alpha_band_index,
+                                warnings=warnings,
+                            )
+                        )
+
+                bands: list[BandInfo] = []
+                for idx in range(1, band_count + 1):
                     desc = src.descriptions[idx - 1]
                     unit = src.units[idx - 1]
                     bands.append(
                         BandInfo(
                             index=idx,
-                            dtype=dtype,
-                            color_interp=ci,
+                            dtype=src.dtypes[idx - 1],
+                            color_interp=color_interps[idx - 1],
                             description=desc if desc else None,
-                            nodata=nodata_val,
+                            nodata=nodata_map[idx],
                             unit=unit if unit else None,
-                            stretch=stretch,
+                            stretch=stretch_map.get(idx),
                         )
                     )
 
@@ -324,7 +491,7 @@ def read_raster_bundle(
                             message=unsupported_reason or "Растр не поддерживается.",
                         ),
                     )
-                    return details, None
+                    return details, None, alpha_band_index
 
                 assert bounds_wgs84 is not None and width is not None and height is not None
                 max_zoom = _estimate_max_zoom(bounds_wgs84, width, height, warnings)
@@ -354,11 +521,15 @@ def read_raster_bundle(
                     warnings=warnings,
                     error=None,
                 )
-                styles = build_styles(details, has_colormap=has_colormap)
+                styles = build_styles(
+                    details,
+                    has_colormap=has_colormap,
+                    alpha_band_index=alpha_band_index,
+                )
                 details = details.model_copy(
                     update={"default_style_id": styles.default_style_id}
                 )
-                return details, styles
+                return details, styles, alpha_band_index
     except RasterReadError:
         raise
     except Exception as exc:
@@ -371,5 +542,5 @@ def read_raster_metadata(
     revision: str,
     source: RasterSource = "original",
 ) -> RasterDetails:
-    details, _ = read_raster_bundle(path, raster_id, revision, source=source)
+    details, _, _ = read_raster_bundle(path, raster_id, revision, source=source)
     return details

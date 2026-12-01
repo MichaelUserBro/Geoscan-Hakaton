@@ -21,13 +21,14 @@ def classify_raster(
     band_count: int,
     color_interps: list[Optional[str]],
     has_colormap: bool,
+    alpha_band_index: Optional[int] = None,
 ) -> RasterKind:
     if band_count <= 0:
         return "unknown"
 
     ci_set = {ci for ci in color_interps if ci}
     if {"red", "green", "blue"}.issubset(ci_set):
-        return "rgba" if "alpha" in ci_set else "rgb"
+        return "rgba" if alpha_band_index is not None else "rgb"
 
     if band_count == 1 and color_interps[0] == "palette" and has_colormap:
         return "palette"
@@ -35,7 +36,7 @@ def classify_raster(
     if band_count == 1:
         return "scalar"
 
-    if band_count == 2 and "gray" in ci_set and "alpha" in ci_set:
+    if band_count == 2 and "gray" in ci_set and alpha_band_index is not None:
         return "scalar"
 
     return "multiband"
@@ -74,16 +75,17 @@ def _append_scalar_presets(items: list[StyleItem], band: BandInfo) -> None:
 def build_styles(
     details: RasterDetails,
     has_colormap: bool = False,
+    alpha_band_index: Optional[int] = None,
 ) -> RasterStylesResponse:
     bands = details.bands or []
-    non_alpha = [b for b in bands if b.color_interp != "alpha"]
+    non_alpha = [b for b in bands if b.index != alpha_band_index]
     valid_non_alpha = [b for b in non_alpha if b.stretch is not None]
 
     items: list[StyleItem] = []
     allow_custom_bands = False
 
     if details.kind in ("rgb", "rgba"):
-        by_ci = {b.color_interp: b for b in bands if b.color_interp}
+        by_ci = {b.color_interp: b for b in non_alpha if b.color_interp}
         r_band = by_ci.get("red")
         g_band = by_ci.get("green")
         b_band = by_ci.get("blue")
@@ -143,7 +145,6 @@ def build_styles(
         allow_custom_bands = False
 
     else:
-        # scalar, multiband, unknown: default gray по первому валидному не-alpha каналу + цветовые шкалы
         if valid_non_alpha:
             _append_scalar_presets(items, valid_non_alpha[0])
         allow_custom_bands = len(valid_non_alpha) >= 1

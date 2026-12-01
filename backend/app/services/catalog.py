@@ -34,6 +34,7 @@ class CatalogEntry:
     details: Optional[RasterDetails]
     styles: Optional[RasterStylesResponse]
     summary: RasterSummary
+    alpha_band_index: Optional[int] = None
     read_error: Optional[str] = None
 
 
@@ -175,7 +176,7 @@ class RasterCatalog:
             )
 
         try:
-            details, styles = read_raster_bundle(
+            details, styles, alpha_band_index = read_raster_bundle(
                 path=path,
                 raster_id=raster_id,
                 revision=revision,
@@ -189,6 +190,7 @@ class RasterCatalog:
                 details=details,
                 styles=styles,
                 summary=_summary_from_details(details),
+                alpha_band_index=alpha_band_index,
             )
         except RasterReadError as exc:
             err_msg = str(exc) or "Не удалось прочитать метаданные GeoTIFF."

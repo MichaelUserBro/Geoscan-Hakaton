@@ -293,3 +293,52 @@ def test_t07_custom_bands_validation_and_constant_all_invalid_palette(
     assert p_opaque.any()
     assert (int(p_arr[0][p_opaque][0]), int(p_arr[1][p_opaque][0]), int(p_arr[2][p_opaque][0])) == (10, 200, 30)
     assert client.get(f"/api/rasters/{pid}/tiles/{z}/{x}/{y}.png?style=gray&bands=1").status_code == 422
+
+    def test_t06_unconfirmed_alpha_header_treated_as_data_band(data_dir: Path) -> None:
+        # 6-канальный uint16 (как Micasence), где 2-й канал помечен alpha, но GDAL не подтверждает маску
+        path = data_dir / "multi_fake_alpha.tif"
+        transform = from_bounds(30.0, 59.0, 30.1, 59.1, 32, 32)
+        data = np.zeros((6, 32, 32), dtype=np.uint16)
+        for idx in range(5):
+            data[idx] = np.linspace(4000 + idx * 500, 40000, 32 * 32, dtype=np.uint16).reshape(32, 32)
+        data[5] = 65535
+
+        with rasterio.open(
+                path,
+                "w",
+                driver="GTiff",
+                height=32,
+                width=32,
+                count=6,
+                dtype="uint16",
+                crs="EPSG:4326",
+                transform=transform,
+        ) as dst:
+            dst.write(data)
+            dst.colorinterp = (
+                ColorInterp.gray,
+                ColorInterp.alpha,
+                ColorInterp.undefined,
+                ColorInterp.undefined,
+                ColorInterp.undefined,
+                ColorInterp.undefined,
+            )
+
+        client = TestClient(create_app(original_dir=data_dir))
+        item = client.get("/api/rasters").json()["items"][0]
+        rid = item["id"]
+        details = client.get(f"/api/rasters/{rid}").json()
+
+        assert details["kind"] == "multiband"
+        assert details["bands"][1]["stretch"] is not None
+        assert any("alpha" in w for w in details["warnings"])
+
+        z = details["max_zoom"]
+        x, y = _lonlat_to_tile(30.05, 59.05, z)
+        resp = client.get(f"/api/rasters/{rid}/tiles/{z}/{x}/{y}.png?style=gray&bands=1")
+        assert resp.status_code == 200
+        arr = _decode_png(resp.content)
+        opaque = arr[3] == 255
+        partial = (arr[3] > 0) & (arr[3] < 255)
+        assert opaque.any()
+        assert not partial.any()

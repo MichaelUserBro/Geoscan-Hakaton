@@ -36,13 +36,13 @@ def _parse_bands(bands_param: str, band_count: int) -> tuple[int, ...]:
     return indexes
 
 
-def _find_alpha_band(details: RasterDetails, selected: tuple[int, ...]) -> Optional[int]:
-    if not details.bands:
+def _select_alpha_band(
+    confirmed_alpha_band: Optional[int],
+    selected: tuple[int, ...],
+) -> Optional[int]:
+    if confirmed_alpha_band is None or confirmed_alpha_band in selected:
         return None
-    for b in details.bands:
-        if b.color_interp == "alpha" and b.index not in selected:
-            return b.index
-    return None
+    return confirmed_alpha_band
 
 
 def _resolve_style(
@@ -50,6 +50,7 @@ def _resolve_style(
     styles: RasterStylesResponse,
     style: Optional[str],
     bands_param: Optional[str],
+    confirmed_alpha_band: Optional[int] = None,
 ) -> tuple[
     RenderMode,
     tuple[int, ...],
@@ -91,7 +92,7 @@ def _resolve_style(
             else:
                 stretch_list.append(None)
 
-        alpha_band = _find_alpha_band(details, indexes)
+        alpha_band = _select_alpha_band(confirmed_alpha_band, indexes)
         mode: RenderMode = "rgb" if effective_style == "rgb" else "gray"
         return mode, indexes, alpha_band, stretch_list, None
 
@@ -105,7 +106,7 @@ def _resolve_style(
     if preset.stretch is not None:
         stretch_list_preset = [(pair[0], pair[1]) for pair in preset.stretch]
 
-    alpha_band = _find_alpha_band(details, indexes)
+    alpha_band = _select_alpha_band(confirmed_alpha_band, indexes)
     return preset.mode, indexes, alpha_band, stretch_list_preset, preset.colormap
 
 
@@ -157,7 +158,11 @@ class TileService:
         max_zoom = details.max_zoom if details.max_zoom is not None else 0
         _validate_xyz(z, x, y, max_zoom)
         mode, band_indexes, alpha_band, stretch, colormap = _resolve_style(
-            details, entry.styles, style, bands
+            details,
+            entry.styles,
+            style,
+            bands,
+            confirmed_alpha_band=entry.alpha_band_index,
         )
 
         acquired = self._semaphore.acquire(timeout=self._acquire_timeout_s)
