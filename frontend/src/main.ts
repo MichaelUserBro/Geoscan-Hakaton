@@ -1,14 +1,18 @@
 import "cesium/Build/Cesium/Widgets/widgets.css";
 import "./styles/viewer.css";
+import { trackCameraFps } from "./cesium/cameraFps";
 import { showRasterLayer } from "./cesium/layers";
 import { createViewer } from "./cesium/viewer";
+import { mountBackendMetrics } from "./components/backendMetrics";
 import { createRasterCatalog } from "./components/rasterCatalog";
 import { apiClient, IncompatibleApiVersionError } from "./services/api";
 
 const app = document.getElementById("app");
 const backendStatus = document.getElementById("backend-status");
-if (!app || !backendStatus) {
-  throw new Error("Контейнер GeoRaster или область статуса backend не найдены.");
+const cameraFps = document.getElementById("camera-fps");
+const metricsPanel = document.getElementById("backend-metrics");
+if (!app || !backendStatus || !cameraFps || !(metricsPanel instanceof HTMLDetailsElement)) {
+  throw new Error("Не найдены контейнер GeoRaster или элементы шапки.");
 }
 
 const workspace = document.createElement("main");
@@ -22,8 +26,10 @@ workspace.append(container);
 app.append(workspace);
 
 const viewer = createViewer(container);
+const disposeCameraFps = trackCameraFps(viewer.scene, cameraFps);
 const catalog = createRasterCatalog((selection) => showRasterLayer(viewer, selection));
 workspace.prepend(catalog.element);
+const disposeBackendMetrics = mountBackendMetrics(metricsPanel);
 
 const healthLifetime = new AbortController();
 const healthMessage = document.createElement("span");
@@ -73,6 +79,8 @@ function disposeApp(): void {
   healthMessage.remove();
   healthRetry.remove();
   catalog.dispose();
+  disposeBackendMetrics();
+  disposeCameraFps();
   if (!viewer.isDestroyed()) {
     viewer.destroy();
   }
