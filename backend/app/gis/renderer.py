@@ -162,6 +162,7 @@ def render_tile(
 ) -> bytes:
     read_indexes = bands + ((alpha_band,) if alpha_band is not None else ())
     palette_map: Optional[dict[int, tuple[int, int, int, int]]] = None
+    band_nodatas: list[Optional[float]] = [None] * len(read_indexes)
 
     try:
         with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MAX_MB):
@@ -171,6 +172,7 @@ def render_tile(
                         palette_map = src.dataset.colormap(bands[0])
                     except ValueError as exc:
                         raise TileRenderError("У растра отсутствует таблица палитры.") from exc
+                band_nodatas = [src.dataset.nodatavals[idx - 1] for idx in read_indexes]
                 img = src.tile(x, y, z, tilesize=tilesize, indexes=read_indexes)
     except TileOutsideBounds:
         return TRANSPARENT_TILE_PNG
@@ -188,21 +190,32 @@ def render_tile(
     data_bands = raw_data[: len(bands)]
     band_masked = raw_mask[: len(bands)]
 
-    # Пиксель валиден, только если все выбранные каналы не замаскированы и конечны
-    valid = ~np.any(band_masked, axis=0)
-    for idx in range(len(bands)):
-        band_arr = data_bands[idx]
-        if np.issubdtype(band_arr.dtype, np.floating):
-            valid &= np.isfinite(band_arr)
-
     if alpha_band is not None:
         raw_alpha = raw_data[len(bands)]
-        alpha_masked = raw_mask[len(bands)]
-        alpha_valid = valid & (~alpha_masked)
+        alpha_valid = np.ones((tilesize, tilesize), dtype=bool)
         if np.issubdtype(raw_alpha.dtype, np.floating):
             alpha_valid &= np.isfinite(raw_alpha)
-        final_alpha = _alpha_to_uint8(raw_alpha, alpha_valid)
+        alpha_nd = band_nodatas[len(bands)]
+        if alpha_nd is not None and np.isfinite(float(alpha_nd)):
+            alpha_valid &= raw_alpha != alpha_nd
+
+        alpha_u8 = _alpha_to_uint8(raw_alpha, alpha_valid)
+        valid = alpha_u8 > 0
+        for idx in range(len(bands)):
+            band_arr = data_bands[idx]
+            if np.issubdtype(band_arr.dtype, np.floating):
+                valid &= np.isfinite(band_arr)
+            nd = band_nodatas[idx]
+            if nd is not None and np.isfinite(float(nd)):
+                valid &= band_arr != nd
+
+        final_alpha = np.where(valid, alpha_u8, 0).astype(np.uint8)
     else:
+        valid = ~np.any(band_masked, axis=0)
+        for idx in range(len(bands)):
+            band_arr = data_bands[idx]
+            if np.issubdtype(band_arr.dtype, np.floating):
+                valid &= np.isfinite(band_arr)
         final_alpha = np.where(valid, 255, 0).astype(np.uint8)
 
     if not np.any(final_alpha):

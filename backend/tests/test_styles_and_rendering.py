@@ -277,7 +277,9 @@ def test_t07_custom_bands_validation_and_constant_all_invalid_palette(
     assert e_styles.json()["items"] == []
     assert e_styles.json()["default_style_id"] is None
     assert e_styles.json()["allow_custom_bands"] is False
-    assert client.get(f"/api/rasters/{eid}/tiles/{z}/{x}/{y}.png").status_code == 422
+    e_tile = client.get(f"/api/rasters/{eid}/tiles/0/0/0.png")
+    assert e_tile.status_code == 422
+    assert e_tile.json()["error"]["code"] == "INVALID_STYLE"
 
     # Palette -> точные цвета из color table, custom bands запрещён
     pid = items["palette.tif"]["id"]
