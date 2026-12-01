@@ -12,6 +12,11 @@ from rio_tiler.io import Reader
 from app.config import GDAL_CACHE_MAX_MB
 from app.models.rasters import ColormapName, StyleMode
 
+from rasterio.enums import Resampling
+from rasterio.transform import Affine, from_bounds
+from rasterio.warp import reproject
+from rio_tiler.utils import has_alpha_band
+
 RenderMode = StyleMode
 
 
@@ -163,6 +168,7 @@ def render_tile(
     read_indexes = bands + ((alpha_band,) if alpha_band is not None else ())
     palette_map: Optional[dict[int, tuple[int, int, int, int]]] = None
     band_nodatas: list[Optional[float]] = [None] * len(read_indexes)
+    unconfirmed_alpha_footprint: Optional[np.ndarray] = None
 
     try:
         with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHE_MAX_MB):
@@ -174,6 +180,29 @@ def render_tile(
                         raise TileRenderError("У растра отсутствует таблица палитры.") from exc
                 band_nodatas = [src.dataset.nodatavals[idx - 1] for idx in read_indexes]
                 img = src.tile(x, y, z, tilesize=tilesize, indexes=read_indexes)
+                if alpha_band is None and has_alpha_band(src.dataset):
+                    grid_h = min(src.dataset.height, 128)
+                    grid_w = min(src.dataset.width, 128)
+                    src_transform = src.dataset.transform * Affine.scale(
+                        src.dataset.width / grid_w,
+                        src.dataset.height / grid_h,
+                    )
+                    tb = src.tms.xy_bounds(x, y, z)
+                    dst_transform = from_bounds(
+                        tb.left, tb.bottom, tb.right, tb.top, tilesize, tilesize
+                    )
+                    footprint = np.zeros((tilesize, tilesize), dtype=np.uint8)
+                    reproject(
+                        source=np.full((grid_h, grid_w), 255, dtype=np.uint8),
+                        destination=footprint,
+                        src_transform=src_transform,
+                        src_crs=src.dataset.crs,
+                        dst_transform=dst_transform,
+                        dst_crs="EPSG:3857",
+                        dst_nodata=0,
+                        resampling=Resampling.nearest,
+                    )
+                    unconfirmed_alpha_footprint = footprint > 0
     except TileOutsideBounds:
         return TRANSPARENT_TILE_PNG
     except TileRenderError:
@@ -211,11 +240,17 @@ def render_tile(
 
         final_alpha = np.where(valid, alpha_u8, 0).astype(np.uint8)
     else:
-        valid = ~np.any(band_masked, axis=0)
+        if unconfirmed_alpha_footprint is not None:
+            valid = unconfirmed_alpha_footprint.copy()
+        else:
+            valid = ~np.any(band_masked, axis=0)
         for idx in range(len(bands)):
             band_arr = data_bands[idx]
             if np.issubdtype(band_arr.dtype, np.floating):
                 valid &= np.isfinite(band_arr)
+            nd = band_nodatas[idx]
+            if nd is not None and np.isfinite(float(nd)):
+                valid &= band_arr != nd
         final_alpha = np.where(valid, 255, 0).astype(np.uint8)
 
     if not np.any(final_alpha):

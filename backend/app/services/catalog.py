@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from app.config import ORIGINAL_DATA_DIR
+from app.config import ORIGINAL_DATA_DIR, RENDER_CONFIG_VERSION
 from app.gis.metadata import RasterReadError, read_raster_bundle
 from app.models.rasters import (
     ErrorDetail,
@@ -61,8 +61,14 @@ def _find_sidecars(tif_path: Path, root: Path) -> list[Path]:
     return [found[name] for name in sorted(found)]
 
 
-def _compute_revision(tif_path: Path, sidecars: list[Path]) -> Optional[str]:
+def _compute_revision(
+    tif_path: Path,
+    sidecars: list[Path],
+    source: str = "original",
+    render_version: str = RENDER_CONFIG_VERSION,
+) -> Optional[str]:
     hasher = hashlib.sha256()
+    hasher.update(f"rules:{render_version};source:{source};".encode("utf-8"))
     try:
         st = tif_path.stat()
         hasher.update(f"src:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))

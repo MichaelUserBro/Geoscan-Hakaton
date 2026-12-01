@@ -11,7 +11,6 @@ from app.models.rasters import ErrorCode, ErrorDetail, ErrorResponse
 from app.services.catalog import RasterCatalog
 
 from app.api.tiles import router as tiles_router
-from app.config import MAX_CONCURRENT_RENDERS, RENDER_ACQUIRE_TIMEOUT_S
 from app.services.tiles import TileService
 
 from app.api.metrics import router as metrics_router

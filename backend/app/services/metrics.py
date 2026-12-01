@@ -5,6 +5,7 @@ from collections import deque
 from typing import Literal, Optional
 
 from app.config import METRICS_SAMPLE_WINDOW
+from app.config import METRICS_MAX_SAMPLE_WINDOW
 from app.models.metrics import MetricsResponse
 
 CacheStatus = Literal["HIT", "MISS", "BYPASS"]
@@ -31,7 +32,8 @@ class MetricsStore:
         self._cache_hits = 0
         self._cache_misses = 0
         self._cache_bypass = 0
-        self._latencies_ms: deque[float] = deque(maxlen=max(1, window_size))
+        clamped_window = max(1, min(METRICS_MAX_SAMPLE_WINDOW, int(window_size)))
+        self._latencies_ms: deque[float] = deque(maxlen=clamped_window)
 
     def record_success(self, cache_status: CacheStatus, latency_ms: float) -> None:
         with self._lock:
