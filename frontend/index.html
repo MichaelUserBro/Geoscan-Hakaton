@@ -9,7 +9,13 @@
     <div id="app">
       <header class="app-header">
         <h1>GeoRaster</h1>
-        <div id="backend-status"></div>
+        <div class="app-header-status">
+          <span id="camera-fps" title="FPS при движении камеры">— FPS</span>
+          <details id="backend-metrics">
+            <summary>Производительность</summary>
+          </details>
+          <div id="backend-status"></div>
+        </div>
       </header>
     </div>
     <script type="module" src="/src/main.ts"></script>
