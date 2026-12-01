@@ -152,7 +152,7 @@ function renderRasterMetadata(container: HTMLElement, details: RasterDetails): v
     .filter((band) => band.color_interp === "alpha")
     .map((band) => band.index == null ? noData : `№ ${band.index}`);
   const alpha = document.createElement("p");
-  alpha.textContent = `Подтверждённый альфа-канал — ${alphaChannels.join(", ") || noData}`;
+  alpha.textContent = `Метка alpha в TIFF — ${alphaChannels.join(", ") || noData}`;
   channels.append(channelsTitle, alpha);
   if (details.bands?.length) {
     channels.append(createBandTable(details.bands));
