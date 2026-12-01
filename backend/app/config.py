@@ -17,3 +17,15 @@ OPTIMIZED_DATA_DIR: Path = _resolve_dir("GEORASTER_OPTIMIZED_DIR", "data/optimiz
 MAX_CONCURRENT_RENDERS: int = int(os.getenv("GEORASTER_MAX_CONCURRENT_RENDERS", "4"))
 RENDER_ACQUIRE_TIMEOUT_S: float = float(os.getenv("GEORASTER_RENDER_TIMEOUT_S", "10.0"))
 GDAL_CACHE_MAX_MB: int = int(os.getenv("GEORASTER_GDAL_CACHE_MB", "128"))
+
+TILE_CACHE_ENABLED: bool = os.getenv("GEORASTER_TILE_CACHE_ENABLED", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+TILE_CACHE_MAX_BYTES: int = int(
+    os.getenv("GEORASTER_TILE_CACHE_BYTES", str(128 * 1024 * 1024))
+)
+METRICS_SAMPLE_WINDOW: int = int(os.getenv("GEORASTER_METRICS_WINDOW", "1000"))
+RENDER_CONFIG_VERSION: str = "v1"

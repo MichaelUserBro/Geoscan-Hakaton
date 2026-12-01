@@ -36,7 +36,7 @@ def get_raster_tile(
 ) -> Response:
     tile_service = _get_tile_service(request)
     try:
-        png_bytes = tile_service.get_tile(
+        result = tile_service.get_tile_with_meta(
             raster_id=raster_id,
             z=z,
             x=x,
@@ -61,7 +61,11 @@ def get_raster_tile(
         raise APIError(422, "READ_FAILED", str(exc)) from exc
 
     return Response(
-        content=png_bytes,
+        content=result.png_bytes,
         media_type="image/png",
-        headers={"Cache-Control": "no-store"},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Cache": result.cache_status,
+            "Server-Timing": f"tile;dur={result.duration_ms:.2f}",
+        },
     )
