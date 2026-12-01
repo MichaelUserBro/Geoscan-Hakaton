@@ -1,4 +1,5 @@
 const API_PREFIX = "/api";
+const API_VERSION = 1;
 
 export type ApiErrorCode =
   | "RASTER_NOT_FOUND"
@@ -21,7 +22,7 @@ export interface ApiErrorResponse {
 
 export interface HealthResponse {
   status: "ok";
-  api_version: 1;
+  api_version: typeof API_VERSION;
 }
 
 export type RasterKind =
@@ -187,6 +188,13 @@ export class ApiError extends Error {
   }
 }
 
+export class IncompatibleApiVersionError extends Error {
+  constructor(version: number) {
+    super(`Несовместимая версия API (v${version} вместо v${API_VERSION}).`);
+    this.name = "IncompatibleApiVersionError";
+  }
+}
+
 export function readErrorDetail(body: unknown): { code: string; message: string } | null {
   if (typeof body !== "object" || body === null || !("error" in body)) {
     return null;
@@ -243,8 +251,19 @@ async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
 }
 
 export const apiClient = {
-  getHealth(signal?: AbortSignal): Promise<HealthResponse> {
-    return requestJson("/health", signal);
+  async getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+    const body = await requestJson<unknown>("/health", signal);
+    if (
+      typeof body !== "object" || body === null || !("status" in body) || body.status !== "ok" ||
+      !("api_version" in body) || typeof body.api_version !== "number" ||
+      !Number.isSafeInteger(body.api_version) || body.api_version < 1
+    ) {
+      throw new ApiError("API GeoRaster вернул некорректный ответ /health.", null);
+    }
+    if (body.api_version !== API_VERSION) {
+      throw new IncompatibleApiVersionError(body.api_version);
+    }
+    return { status: body.status, api_version: body.api_version };
   },
 
   listRasters(signal?: AbortSignal): Promise<RasterListResponse> {
