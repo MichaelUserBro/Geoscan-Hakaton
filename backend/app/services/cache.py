@@ -58,3 +58,19 @@ class TileCache:
         with self._lock:
             self._store.clear()
             self._current_bytes = 0
+
+    def invalidate_raster(self, raster_id: str) -> int:
+        """Удаляет все кешированные тайлы указанного raster_id (ключ начинается с raster_id)."""
+        removed = 0
+        with self._lock:
+            stale_keys = [
+                key
+                for key in self._store
+                if isinstance(key, tuple) and key and key[0] == raster_id
+            ]
+            for key in stale_keys:
+                evicted = self._store.pop(key, None)
+                if evicted is not None:
+                    self._current_bytes -= len(evicted)
+                    removed += 1
+        return removed

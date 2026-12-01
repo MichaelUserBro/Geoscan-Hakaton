@@ -170,3 +170,17 @@ def test_t14_parallel_tile_requests_no_hangs_or_handle_leaks(data_dir: Path) -> 
     # На Windows удаление исходного TIFF после запросов проверяет, что ни один дескриптор не утёк
     tif_path.unlink()
     assert not tif_path.exists()
+
+def test_t11_metrics_window_clamped_to_contract_max_1000(data_dir: Path) -> None:
+    app = create_app(original_dir=data_dir, metrics_sample_window=1001)
+    store = app.state.metrics
+    for i in range(1005):
+        store.record_success("HIT", float(i + 1))
+
+    client = TestClient(app)
+    resp = client.get("/api/metrics")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["tile_requests"] == 1005
+    assert body["tile_success"] == 1005
+    assert body["sample_count"] == 1000

@@ -27,5 +27,20 @@ TILE_CACHE_ENABLED: bool = os.getenv("GEORASTER_TILE_CACHE_ENABLED", "1").strip(
 TILE_CACHE_MAX_BYTES: int = int(
     os.getenv("GEORASTER_TILE_CACHE_BYTES", str(128 * 1024 * 1024))
 )
-METRICS_SAMPLE_WINDOW: int = int(os.getenv("GEORASTER_METRICS_WINDOW", "1000"))
+METRICS_MAX_SAMPLE_WINDOW: int = 1000
+METRICS_SAMPLE_WINDOW: int = max(
+    1,
+    min(
+        METRICS_MAX_SAMPLE_WINDOW,
+        int(os.getenv("GEORASTER_METRICS_WINDOW", str(METRICS_MAX_SAMPLE_WINDOW))),
+    ),
+)
 RENDER_CONFIG_VERSION: str = "v1"
+
+USE_OPTIMIZED_DATA: bool = os.getenv("GEORASTER_USE_OPTIMIZED", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+OPTIMIZED_MANIFEST_FILENAME: str = "manifest.json"

@@ -97,6 +97,11 @@ def _resolve_style(
                 f"Для стиля {effective_style} требуется ровно {expected_len} канал(а)."
             )
 
+        if confirmed_alpha_band is not None and confirmed_alpha_band in indexes:
+            raise InvalidStyleError(
+                "Подтверждённый alpha-канал нельзя выбирать как канал данных."
+            )
+
         band_map = {b.index: b for b in details.bands}
         stretch_list: list[Optional[tuple[float, float]]] = []
         for idx in indexes:
