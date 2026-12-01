@@ -13,19 +13,25 @@
 - [ ] Встреча: CUSTOMER_QUESTIONS и DECISIONS обновлены.
 - [ ] B-02 каталог и metadata.
 - [ ] B-03 первый реальный XYZ PNG.
-- [ ] F-02 реальный TIFF отображается правильно.
+- [ ] F-02 — PR #3, merge `f19b5c0`. Реальные CIR RGBA и Thermal Gray отрисованы в Cesium с проверенной геопривязкой. Восстановление после реального `409 STALE_REVISION` подтверждено.
+  - Осталось подтвердить контрольную отметку T10 и частичное полярное покрытие в Cesium.
 - [ ] B-04 gray/16-bit/multi/NoData.
-- [ ] F-03 flyTo/visibility/opacity/styles.
+  - [x] T06 — сохранение частичной alpha исправлено в `ba3b045`. Тест прошёл на `main` (`8bb513e`).
+- [ ] F-03 — PR #4, merge `3b9d3db`. Перелёт к слою, видимость, непрозрачность, пресеты и ручные каналы проверены на реальных RGBA и scalar. Регрессия F-03.5 при `STALE_REVISION` исправлена в `bf446f2` и проверена.
+  - Осталось проверить DEM, multiband, NoData и встроенную TIFF-палитру на реальных данных.
 - [ ] A-01/A-02 (если доступна): приём HANDOFF B-01 → A-01, аудит инвентаризации и spikes.
 - [ ] 23:59 совместный MVP smoke, тег при готовности.
 
 ## 1 декабря
-- [ ] F-04/F-05 UI, метрики и легенда (если доступны).
+- [ ] F-04 — PR #5, merge `ec91207`. Подтверждены интерфейс при 1366×768 и 1920×1080, статус backend, смена и удаление слоя, текстовая легенда и `requestRenderMode`.
+  - Осталась визуальная цветовая шкала для подтверждённых палитр `viridis`, `terrain` и `inferno`.
+- [ ] F-05 — метрики и полнота легенд для доступных стилей. При запуске отмечена медленная первичная загрузка каталога и тайлов. Оптимизация отложена до F-05.
 - [ ] B-05 корректность и coverage, P0 tests.
 - [ ] B-06 bounded cache/metrics или documented fallback.
 - [ ] Handoff GIS files с SHA, Anna подтверждает.
 - [ ] A-03 COG или устранение критического пробела.
 - [ ] B-07/F-06 совместная интеграция, production build.
+  - [x] Корневой `start.ps1` (часть F-06), коммит `fcb0727`, PR #6, merge `8bb513e`. Владелец проверил запуск из основного репозитория в Windows PowerShell 5.1. Каталог и растровые тайлы отображаются. `.venv` пересоздана на Python 3.12.10, зависимости установлены из `backend/requirements.txt`, `pip check` пройден.
 - [ ] A-04 реальные benchmark results + environment.
 - [ ] A-05 terrain только если принято решение.
 - [ ] К 20:00 compatibility всех 10: pass/partial/unsupported/error/not_tested.
@@ -37,7 +43,7 @@
 ## Релизные доказательства (заполнить)
 - SHA / tag:
 - Устройство / OS / Python / Node:
-- Backend tests:
+- Backend tests: на `main` (`8bb513e`) `pytest backend/tests -q -p no:cacheprovider` → `12 passed, 13 warnings in 1.23s`.
 - Frontend build/typecheck:
 - Реальные файлы проверено X из 10:
 - Ограничения:
