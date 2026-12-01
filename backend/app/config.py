@@ -36,3 +36,11 @@ METRICS_SAMPLE_WINDOW: int = max(
     ),
 )
 RENDER_CONFIG_VERSION: str = "v1"
+
+USE_OPTIMIZED_DATA: bool = os.getenv("GEORASTER_USE_OPTIMIZED", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+OPTIMIZED_MANIFEST_FILENAME: str = "manifest.json"

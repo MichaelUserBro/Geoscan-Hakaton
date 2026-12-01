@@ -20,6 +20,7 @@ from app.config import (
     RENDER_ACQUIRE_TIMEOUT_S,
     TILE_CACHE_ENABLED,
     TILE_CACHE_MAX_BYTES,
+    USE_OPTIMIZED_DATA,
 )
 from app.services.cache import TileCache
 from app.services.metrics import MetricsStore
@@ -32,6 +33,8 @@ def _error_response(status_code: int, code: ErrorCode, message: str) -> JSONResp
 
 def create_app(
     original_dir: Optional[Path] = None,
+    optimized_dir: Optional[Path] = None,
+    use_optimized: bool = USE_OPTIMIZED_DATA,
     max_concurrent_renders: int = MAX_CONCURRENT_RENDERS,
     render_acquire_timeout_s: float = RENDER_ACQUIRE_TIMEOUT_S,
     tile_cache_enabled: bool = TILE_CACHE_ENABLED,
@@ -46,8 +49,13 @@ def create_app(
         openapi_url="/openapi.json",
     )
 
-    catalog = RasterCatalog(original_dir=original_dir)
     tile_cache = TileCache(max_bytes=tile_cache_max_bytes)
+    catalog = RasterCatalog(
+        original_dir=original_dir,
+        optimized_dir=optimized_dir,
+        use_optimized=use_optimized,
+        on_raster_invalidated=tile_cache.invalidate_raster,
+    )
     metrics_store = MetricsStore(window_size=metrics_sample_window)
 
     app.state.catalog = catalog
