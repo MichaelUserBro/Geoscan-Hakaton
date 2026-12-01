@@ -3,6 +3,7 @@ import {
   Math as CesiumMath,
   Rectangle,
   RequestErrorEvent,
+  RequestState,
   Resource,
   UrlTemplateImageryProvider,
   WebMercatorProjection,
@@ -66,6 +67,7 @@ interface MountedLayer {
   layer: ImageryLayer;
   provider: RasterImageryProvider;
   tileLoaded: boolean;
+  busyMessage?: string;
   unsubscribe(): void;
 }
 
@@ -76,8 +78,11 @@ class RasterImageryLayer extends ImageryLayer {
   }
 }
 
+const BUSY_RETRY_DELAY_MS = 600;
+
 class RasterImageryProvider extends UrlTemplateImageryProvider {
   private readonly pendingRequests = new Set<Request>();
+  private busyRetry?: { request: Request; cause: RequestErrorEvent };
 
   constructor(options: UrlTemplateImageryProvider.ConstructorOptions, private readonly onTileLoaded: () => void) {
     super(options);
@@ -89,11 +94,27 @@ class RasterImageryProvider extends UrlTemplateImageryProvider {
     const request = args[3];
     if (request) this.pendingRequests.add(request);
     return pending.then((image) => {
+      const busyRetry = this.busyRetry;
+      // Cesium can decline the retry when its scheduler has no open slot.
+      if (!image && busyRetry && busyRetry.request === request) throw busyRetry.cause;
       if (image) this.onTileLoaded();
       return image;
     }).finally(() => {
       if (request) this.pendingRequests.delete(request);
+      if (this.busyRetry?.request === request) this.busyRetry = undefined;
     });
+  }
+
+  async retryBusy(request: Request, cause: unknown): Promise<boolean> {
+    if (this.busyRetry || !(cause instanceof RequestErrorEvent) || cause.statusCode !== 503) return false;
+    const error = await readTileError(cause);
+    if (this.busyRetry || !this.pendingRequests.has(request) || !isBusyTileError(error)) return false;
+
+    // Reserve one retry for the provider instead of queueing a burst of failed tiles.
+    this.busyRetry = { request, cause };
+    await new Promise<void>((resolve) => window.setTimeout(resolve, BUSY_RETRY_DELAY_MS));
+    return this.pendingRequests.has(request) && request.state !== RequestState.CANCELLED &&
+      !("cancelled" in request && request.cancelled);
   }
 
   cancelPendingRequests(): void {
@@ -158,7 +179,7 @@ async function readTileError(cause: unknown): Promise<ApiError> {
 
   let body: unknown = cause.response;
   try {
-    if (body instanceof Response) body = await body.json();
+    if (body instanceof Response) body = await body.clone().json();
     if (body instanceof Blob) body = await body.text();
     if (typeof body === "string") body = JSON.parse(body);
   } catch {
@@ -171,6 +192,10 @@ async function readTileError(cause: unknown): Promise<ApiError> {
     cause.statusCode,
     detail?.code,
   );
+}
+
+function isBusyTileError(error: ApiError): boolean {
+  return error.status === 503 && error.code === "BUSY";
 }
 
 export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection): RasterLayerControls {
@@ -191,6 +216,7 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
   function reportTileStatus(): void {
     if (!mounted) return;
     if (!settings.visible) reportStatus("info", "Слой скрыт.");
+    else if (mounted.busyMessage) reportStatus("warning", `Часть тайлов недоступна. ${mounted.busyMessage}`);
     else if (mounted.tileLoaded) reportStatus("info", "Получен тайл растра.");
     else reportStatus("loading", "Ожидание тайлов…");
   }
@@ -232,7 +258,7 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
     const styleId = style.mode === "preset" ? style.id : style.mode;
     const bands = style.mode === "preset" ? null : style.bands.join(",");
     try {
-      const provider = new RasterImageryProvider({
+      const provider: RasterImageryProvider = new RasterImageryProvider({
         url: new Resource({
           url: `/api/rasters/${encodeURIComponent(rasterId)}/tiles/{z}/{x}/{y}.png`,
           queryParameters: {
@@ -242,6 +268,8 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
           },
           // A blob request preserves status and the JSON error body in Cesium.
           headers: { Accept: "image/png" },
+          retryAttempts: 1,
+          retryCallback: (resource, error) => resource ? provider.retryBusy(resource.request, error) : false,
         }),
         customTags: {
           rasterStyle: () => styleId,
@@ -264,10 +292,7 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
       const layer = new RasterImageryLayer(provider, { show: settings.visible, alpha: settings.opacity });
       const unsubscribe = provider.errorEvent.addEventListener((event: TileProviderError) => {
         event.retry = false;
-        if (signal.aborted || mounted?.provider !== provider) return;
-        handlingError = true;
-        removeLayer();
-        void handleTileError(event.error, currentDetails.revision, style);
+        void handleTileError(provider, event.error, currentDetails.revision, style);
       });
       mounted = { layer, provider, tileLoaded: false, unsubscribe };
       // Start requesting tiles at the raster extent on the first mount.
@@ -286,12 +311,25 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
     }
   }
 
-  async function handleTileError(cause: unknown, failedRevision: string, style: RasterStyleSelection): Promise<void> {
+  async function handleTileError(
+    provider: RasterImageryProvider,
+    cause: unknown,
+    failedRevision: string,
+    style: RasterStyleSelection,
+  ): Promise<void> {
+    if (signal.aborted || mounted?.provider !== provider) return;
+    const error = await readTileError(cause);
+    if (signal.aborted || mounted?.provider !== provider) return;
+    if (isBusyTileError(error)) {
+      mounted.busyMessage = error.message;
+      reportTileStatus();
+      return;
+    }
+
+    handlingError = true;
+    removeLayer();
     let refresh: AbortController | undefined;
     try {
-      const error = await readTileError(cause);
-      if (signal.aborted) return;
-
       const checkRevision = error.status === null || error.isStaleRevision;
       if (checkRevision) snapshot = undefined;
       if (recoveryUsed) {
