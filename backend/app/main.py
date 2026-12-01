@@ -14,6 +14,17 @@ from app.api.tiles import router as tiles_router
 from app.config import MAX_CONCURRENT_RENDERS, RENDER_ACQUIRE_TIMEOUT_S
 from app.services.tiles import TileService
 
+from app.api.metrics import router as metrics_router
+from app.config import (
+    MAX_CONCURRENT_RENDERS,
+    METRICS_SAMPLE_WINDOW,
+    RENDER_ACQUIRE_TIMEOUT_S,
+    TILE_CACHE_ENABLED,
+    TILE_CACHE_MAX_BYTES,
+)
+from app.services.cache import TileCache
+from app.services.metrics import MetricsStore
+
 
 def _error_response(status_code: int, code: ErrorCode, message: str) -> JSONResponse:
     payload = ErrorResponse(error=ErrorDetail(code=code, message=message))
@@ -24,6 +35,9 @@ def create_app(
     original_dir: Optional[Path] = None,
     max_concurrent_renders: int = MAX_CONCURRENT_RENDERS,
     render_acquire_timeout_s: float = RENDER_ACQUIRE_TIMEOUT_S,
+    tile_cache_enabled: bool = TILE_CACHE_ENABLED,
+    tile_cache_max_bytes: int = TILE_CACHE_MAX_BYTES,
+    metrics_sample_window: int = METRICS_SAMPLE_WINDOW,
 ) -> FastAPI:
     app = FastAPI(
         title="GeoRaster API",
@@ -34,14 +48,20 @@ def create_app(
     )
 
     catalog = RasterCatalog(original_dir=original_dir)
+    tile_cache = TileCache(max_bytes=tile_cache_max_bytes)
+    metrics_store = MetricsStore(window_size=metrics_sample_window)
+
     app.state.catalog = catalog
+    app.state.tile_cache = tile_cache
+    app.state.metrics = metrics_store
     app.state.tile_service = TileService(
         catalog=catalog,
+        cache=tile_cache,
+        metrics=metrics_store,
+        cache_enabled=tile_cache_enabled,
         max_concurrent_renders=max_concurrent_renders,
         acquire_timeout_s=render_acquire_timeout_s,
     )
-
-    app.state.catalog = RasterCatalog(original_dir=original_dir)
 
     @app.exception_handler(APIError)
     async def handle_api_error(_request: Request, exc: APIError) -> JSONResponse:
@@ -77,6 +97,7 @@ def create_app(
 
     app.include_router(rasters_router)
     app.include_router(tiles_router)
+    app.include_router(metrics_router)
     return app
 
 
