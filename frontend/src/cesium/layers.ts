@@ -290,21 +290,36 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
       reportStatus("loading", "Ошибка загрузки тайла. Проверка ревизии растра…");
       refresh = new AbortController();
       const refreshSignal = AbortSignal.any([signal, refresh.signal]);
-      const [updatedDetails, updatedStyles] = await Promise.all([
-        apiClient.getRasterDetails(rasterId, refreshSignal),
-        apiClient.getRasterStyles(rasterId, refreshSignal).catch((error: unknown) => {
-          if (error instanceof ApiError && error.status === 422 && error.code === "UNSUPPORTED_RASTER") return null;
-          throw error;
+      const [updatedDetails, stylesResult] = await Promise.all([
+        apiClient.getRasterDetails(rasterId, refreshSignal).then((updated) => {
+          if (refreshSignal.aborted || updated?.id !== rasterId) return updated;
+          if (updated.status === "unsupported" || (updated.status === "ready" &&
+            typeof updated.revision === "string" && updated.revision.length > 0)) {
+            rectangle = updated.status === "ready" ? rasterRectangle(updated) : undefined;
+            updateDetails(updated);
+            notifyAvailability();
+          }
+          return updated;
         }),
+        // A style error must not cancel the independently useful metadata request.
+        apiClient.getRasterStyles(rasterId, refreshSignal).then(
+          (styles) => ({ styles }),
+          (error: unknown) => {
+            if (error instanceof ApiError && error.status === 422 && error.code === "UNSUPPORTED_RASTER") {
+              return { styles: null };
+            }
+            return { error };
+          },
+        ),
       ]);
       if (signal.aborted) return;
 
       if (updatedDetails?.id === rasterId && updatedDetails.status === "unsupported") {
-        rectangle = undefined;
-        updateDetails(updatedDetails);
         reportStatus("error", `Слой недоступен. ${updatedDetails.error.message}`);
         return;
       }
+      if ("error" in stylesResult) throw stylesResult.error;
+      const updatedStyles = stylesResult.styles;
       if (
         updatedDetails?.status !== "ready" || updatedDetails.id !== rasterId ||
         !updatedStyles || !stylesMatchDetails(updatedDetails, updatedStyles)
@@ -316,8 +331,6 @@ export function showRasterLayer(viewer: Viewer, selection: RasterLayerSelection)
         reportStatus("error", `Слой недоступен. Ревизия растра не изменилась. ${error.message}`);
         return;
       }
-      rectangle = rasterRectangle(updatedDetails);
-      updateDetails(updatedDetails);
       snapshot = { details: updatedDetails, styles: updatedStyles };
       const applied = resolveAppliedStyle(style, updatedDetails, updatedStyles);
       if (!applied) {
